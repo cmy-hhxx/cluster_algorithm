@@ -89,8 +89,34 @@ def _strip_data_core_base(raw_url: str) -> str:
     return u
 
 
+def _local_host_ips() -> set[str]:
+    ips: set[str] = {"127.0.0.1", "::1", "localhost"}
+    try:
+        hn = socket.gethostname()
+        _, _, addrs = socket.gethostbyname_ex(hn)
+        ips.update(addrs)
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None):
+            addr = info[4][0]
+            if addr:
+                ips.add(str(addr))
+    except OSError:
+        pass
+    return ips
+
+
+def _is_same_host_endpoint(host: str, ep_hostname: str = "") -> bool:
+    if not host:
+        return False
+    if ep_hostname and ep_hostname == socket.gethostname():
+        return True
+    return host in _local_host_ips()
+
+
 def resolve_data_core_url(explicit_url: str | None = None, data_root: str | None = None) -> str:
-    """统一基地址解析：显式参数/DATA_CORE_URL > 旧 env > .runtime/pg_endpoint.json(host:5003) > 127.0.0.1:5003。"""
+    """统一基地址解析：显式参数/DATA_CORE_URL > 旧 env > .runtime/pg_endpoint.json(同机折回 127.0.0.1，跨机用 host:5003) > 127.0.0.1:5003。"""
     for cand in (
         explicit_url,
         os.environ.get("DATA_CORE_URL"),
@@ -106,9 +132,14 @@ def resolve_data_core_url(explicit_url: str | None = None, data_root: str | None
     if ep_path.is_file():
         try:
             ep = json.loads(ep_path.read_text(encoding="utf-8"))
-            host = str(ep.get("host") or "").strip() if isinstance(ep, dict) else ""
-            if host:
-                return f"http://{host}:5003"
+            if isinstance(ep, dict):
+                host = str(ep.get("host") or "").strip()
+                ep_hn = str(ep.get("hostname") or "").strip()
+                if host:
+                    # 5003 本机免鉴权仅认 127.0.0.1 / ::1；同机容器经 Pod IP 连 5003 开鉴权后会 401，自动折回 loopback
+                    if _is_same_host_endpoint(host, ep_hn):
+                        return "http://127.0.0.1:5003"
+                    return f"http://{host}:5003"
         except Exception:  # noqa: BLE001
             pass
     return "http://127.0.0.1:5003"

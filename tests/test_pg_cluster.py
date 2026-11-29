@@ -352,8 +352,17 @@ class TestPGClusterHTTP(unittest.TestCase):
                 PG.resolve_data_core_url("http://10.1.2.3:5003/api/v1/data-core/clusters/bind", self.data_root),
                 "http://10.1.2.3:5003",
             )
-            # 2) 未配 env 时回落到 .runtime/pg_endpoint.json 的 host + :5003
+            # 2) 未配 env 且跨机时回落到 .runtime/pg_endpoint.json 的 host + :5003
             self.assertEqual(PG.resolve_data_core_url(None, self.data_root), "http://10.244.166.137:5003")
+            # 2b) 同机 Pod（hostname 或本机 IP 命中）自动折回 127.0.0.1:5003，避免开鉴权后 Pod IP 401
+            with open(os.path.join(rt_dir, "pg_endpoint.json"), "w", encoding="utf-8") as fh:
+                json.dump({"host": "10.244.166.137", "hostname": "same-pod-host", "port": 5432}, fh)
+            with mock.patch("socket.gethostname", return_value="same-pod-host"):
+                self.assertEqual(PG.resolve_data_core_url(None, self.data_root), "http://127.0.0.1:5003")
+            with open(os.path.join(rt_dir, "pg_endpoint.json"), "w", encoding="utf-8") as fh:
+                json.dump({"host": "10.244.166.137", "port": 5432}, fh)
+            with mock.patch.object(PG, "_local_host_ips", return_value={"127.0.0.1", "10.244.166.137"}):
+                self.assertEqual(PG.resolve_data_core_url(None, self.data_root), "http://127.0.0.1:5003")
             # 3) pg_endpoint.json 也不存在时回退 127.0.0.1:5003
             self.assertEqual(PG.resolve_data_core_url(None, os.path.join(self.tmp, "missing")), "http://127.0.0.1:5003")
 
