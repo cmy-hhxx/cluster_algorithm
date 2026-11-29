@@ -45,7 +45,7 @@ while true; do
   fi
   echo "[$(date '+%F %T')] 增量触发（渠道 ${CH}，后端 ${BACKEND}）"
   rc=0
-  if [[ "$CH" == "aime" && "$BACKEND" == "pg" ]]; then
+  if [[ "$CH" == "aime" ]]; then
     python3 bin/pg_cluster.py incremental \
       --concurrency "$CONC" \
       --daily-publish-hour "$DAILY_HOUR" || rc=$?

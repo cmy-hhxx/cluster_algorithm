@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 仓库回归冒烟测试：原位流水线 + 归类/重问/探活 + cluster_pkg + bench_module
+# 仓库回归冒烟测试：问财原位流水线 + AIME PG/HTTP + 归类/重问/探活 + cluster_pkg
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(dirname "$HERE")

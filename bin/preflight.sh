@@ -1,26 +1,26 @@
 #!/usr/bin/env bash
 # 开跑前的预检。分三种结果：
 #   OK      这一项没问题
-#   BLOCKED 外部条件没到（网关没开、数据还没搬来），环境本身是对的 → 不算失败，但不许开跑
+#   BLOCKED 外部条件没到（网关没开、数据还没搬来、5003 暂不可达），环境本身是对的 → 不算失败，但不许开跑
 #   FAIL    环境有问题，必须修
 # 退出码：有 FAIL → 1；只有 BLOCKED → 0（这样「环境部署完成」可验证）；全 OK → 0 并提示可以开跑。
 #
 # 用法：bin/preflight.sh [<datasets_root>]
-#   渠道根优先取 .deploy/env.sh 里的 WENCAI_ROOT / AIME_ROOT / CASE_INDEX_ROOT / CLUSTER_CHANNEL，
-#   没设才用位置参数 <datasets_root> 拼（兼容拆分前的单根布局）。
+#   渠道配置优先取 .deploy/env.sh 里的 CLUSTER_CHANNEL / DATA_CORE_URL（AIME）或 WENCAI_ROOT（问财），
+#   问财未设时可用位置参数 <datasets_root> 拼。
 set -uo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$ROOT"
 DS=${1:-}
-# 先加载环境（PATH 指到 venv、字体、渠道根、网关、TZ）
+# 先加载环境（PATH 指到 venv、字体、渠道根、网关、TZ、DATA_CORE_URL）
 if [[ -f .deploy/env.sh ]]; then source .deploy/env.sh; fi
 
 if [[ -n "$DS" ]]; then
   WENCAI_ROOT=${WENCAI_ROOT:-$DS/0_wencai/eval_output}
-  AIME_ROOT=${AIME_ROOT:-$DS/1_aime/eval_output}
   CASE_INDEX_ROOT=${CASE_INDEX_ROOT:-$DS}
 fi
-CH=${CLUSTER_CHANNEL:-auto}
+CH=${CLUSTER_CHANNEL:-wencai}
+[[ "$CH" == "auto" ]] && CH=wencai
 
 FAIL=0; BLOCKED=()
 ok()   { printf '  \033[32mOK\033[0m      %s\n' "$1"; }
@@ -48,85 +48,93 @@ if [[ $? -eq 0 ]]; then ok "VERSION ${V}"; else bad "VERSION ${V}，低于 4.1�
 
 echo "[3/8] .deploy/env.sh"
 if [[ -f .deploy/env.sh ]]; then
-  ( source .deploy/env.sh ) >/dev/null 2>&1 && ok "存在且可 source（渠道 ${CH}）" || bad "存在但 source 失败"
+  if ( source .deploy/env.sh ) >/dev/null 2>&1; then
+    PERM=$(stat -c '%a' .deploy/env.sh 2>/dev/null || stat -f '%Lp' .deploy/env.sh 2>/dev/null || echo "")
+    if [[ -n "$PERM" && "$PERM" != "600" ]]; then
+      warn "存在且可 source（渠道 ${CH}），但权限为 ${PERM}，建议 chmod 600 .deploy/env.sh"
+    else
+      ok "存在且可 source（渠道 ${CH}，权限 ${PERM:-600}）"
+    fi
+  else
+    bad "存在但 source 失败"
+  fi
 else
   bad "缺少 .deploy/env.sh（服务器上按 docs/deploy.md 建；本地没有是正常的）"
 fi
 
 echo "[4/8] 渠道与数据根"
-BACKEND=${CLUSTER_BACKEND:-files}
-if [[ "$CH" == "aime" && "$BACKEND" == "pg" ]]; then
+if [[ "$CH" == "aime" ]]; then
   PG_ROOT=${AIME_DATA_ROOT:-/mnt/aime_eval_ssd/1_aime}
   PG_CORE=${PG_DATA_CORE_PATH:-/opt/pg_data_core}
-  HEALTH_URL=${DATA_CORE_HEALTH_URL:-http://127.0.0.1:5003/api/v1/data-core/health}
-  [[ -d "$PG_ROOT/cluster_tree" ]] && ok "AIME 数据根 ${PG_ROOT}（cluster_tree 就绪）" \
-    || bad "缺少目录：${PG_ROOT}/cluster_tree"
-  PG_OUT=$(PYTHONPATH="${PG_CORE}:${PYTHONPATH:-}" python3 - "$PG_ROOT" <<'PYPG' 2>&1
-import sys
-try:
-    import psycopg, zstandard  # noqa: F401
-    from pg_data_core.config import load_config
-    from pg_data_core.db import connect_direct
-except Exception as e:
-    print(f"IMPORT_FAIL: {e}")
+  if [[ -d "$PG_ROOT/cluster_tree" ]]; then
+    ok "AIME 数据根 ${PG_ROOT}（cluster_tree 就绪）"
+  else
+    warn "缺少目录：${PG_ROOT}/cluster_tree（仅全量 publish 本地写盘需要；纯 HTTP 增量不受影响）"
+  fi
+
+  # 纯 HTTP 校验 Data Core 5003：/health + /clusters/trees + /monitor/summary（无业务 SQL）
+  HTTP_OUT=$(python3 - "$PG_ROOT" <<'PYHTTP' 2>&1
+import os, sys
+sys.path.insert(0, os.path.abspath("bin"))
+import pg_cluster as PG
+
+base = PG.resolve_data_core_url(data_root=sys.argv[1])
+tok = os.environ.get("DATA_CORE_API_TOKEN", "").strip()
+tok_tag = "Bearer已配" if tok else "无Token(本机免鉴权)"
+if tok and any(tok.startswith(p) for p in ("admin:", "rw:", "ro:")):
+    print(f"FAIL_TOKEN: DATA_CORE_API_TOKEN 不应包含角色前缀（如 admin:）")
     sys.exit(2)
+
+backend = PG.PGBackend(data_core_url=base, data_root=sys.argv[1])
 try:
-    cfg = load_config(role="ro", data_root=sys.argv[1])
-    with connect_direct(cfg, app_name="cluster_preflight") as conn:
-        rows = conn.execute("""
-            SELECT p.model, COUNT(*) AS tot, COUNT(*) FILTER (WHERE p.cluster_code IS NULL) AS nulls
-            FROM public.eval_problems p
-            JOIN public.eval_outputs o ON o.output_id = p.output_id AND o.is_latest = TRUE
-            JOIN public.eval_inputs i ON i.input_id = p.input_id AND NOT i.is_deleted
-            GROUP BY p.model ORDER BY p.model
-        """).fetchall()
-    parts = [f"{r['model']}:{r['tot']}(待聚 {r['nulls']})" for r in rows]
-    print("PG_OK: " + (", ".join(parts) if parts else "empty"))
+    h = backend.health_check()
+    if not h.get("ok"):
+        print(f"BLOCKED: 5003 health 返回 ok={h.get('ok')} ({base})")
+        sys.exit(3)
+    trees = backend.list_cluster_trees(current_only=True, include_nodes=False)
+    models = backend.discover_models()
+    stats = backend.model_cluster_stats(models) if models else {}
+    parts = [f"{m}:{stats.get(m, {}).get('total', 0)}(待聚 {stats.get(m, {}).get('pending', 0)})" for m in models]
+    print(f"HTTP_OK: {base} [{tok_tag}] trees={len(trees)} models=" + (", ".join(parts) if parts else "empty"))
 except Exception as e:
-    print(f"PG_FAIL: {e}")
-    sys.exit(1)
-PYPG
+    print(f"BLOCKED: 5003 Data Core HTTP 不可用 ({base}, {tok_tag}): {e}")
+    sys.exit(3)
+PYHTTP
   )
-  pg_rc=$?
-  if (( pg_rc == 0 )); then ok "$PG_OUT"
-  elif (( pg_rc == 2 )); then bad "${PG_OUT}（检查 /opt/cluster-venv/pyvenv.cfg 的 include-system-site-packages=true）"
-  else bad "$PG_OUT"; fi
-  H_CODE=$(curl -s -m 4 --noproxy '*' -o /dev/null -w '%{http_code}' "$HEALTH_URL" 2>/dev/null || echo 000)
-  if [[ "$H_CODE" == "200" ]]; then ok "5003 data-core health -> 200（${HEALTH_URL}）"
-  else blk "5003 data-core health 不可达（HTTP ${H_CODE}：${HEALTH_URL}）"; fi
+  http_rc=$?
+  if (( http_rc == 0 )); then ok "$HTTP_OUT"
+  elif (( http_rc == 2 )); then bad "$HTTP_OUT"
+  else blk "$HTTP_OUT"; fi
+
+  # 仅校验本地 publish 只读游标所需依赖可 import（不跑业务 SQL）
+  IMP_OUT=$(PYTHONPATH="${PG_CORE}:${PYTHONPATH:-}" python3 -c "import psycopg, zstandard, pg_data_core; print('OK')" 2>&1)
+  if [[ "$IMP_OUT" == "OK" ]]; then
+    ok "本地 publish 只读流式游标依赖就绪（psycopg / zstandard / pg_data_core）"
+  else
+    warn "缺少本地 publish 游标依赖（纯 HTTP 增量不受影响，全量 publish 需 /opt/cluster-venv 开启 system-site-packages）：${IMP_OUT}"
+  fi
 else
-HR=0
-if [[ "$CH" == "wencai" || "$CH" == "auto" ]] && [[ -n "${WENCAI_ROOT:-}" ]]; then
-  # 只数真正会被扫描到的目录：.delivery/.runs 这类状态目录在 ceph 上可能有几十万个小文件，
-  # find 全树遍历会把预检拖成几分钟（2026-11-09 实测），所以先 prune 掉再数。
-  N=$(find "$WENCAI_ROOT" \( -name '.*' -o -name cluster -o -name comparison -o -name criteria \) -prune -o -name '*attribution*.jsonl' -print 2>/dev/null | grep -vE '/(\.|cluster|comparison|criteria)' | wc -l | tr -d ' ')
-  if [[ -d "$WENCAI_ROOT" ]]; then
-    if [[ "$N" -gt 0 ]]; then ok "问财 ${WENCAI_ROOT}（${N} 个 attribution 文件）"; HR=$((HR + 1))
-    else blk "问财 ${WENCAI_ROOT} 存在但没有 attribution 文件（等数据）"; fi
-  else bad "问财根不存在：$WENCAI_ROOT"; fi
-fi
-if [[ "$CH" == "aime" || "$CH" == "auto" ]] && [[ -n "${AIME_ROOT:-}" ]]; then
-  N=$(find "$AIME_ROOT" \( -name '.*' -o -name cluster -o -name comparison -o -name criteria \) -prune -o -name '*attribution*.jsonl' -print 2>/dev/null | grep -vE '/(\.|cluster|comparison|criteria)' | wc -l | tr -d ' ')
-  if [[ -d "$AIME_ROOT" ]]; then
-    if [[ "$N" -gt 0 ]]; then ok "AIME ${AIME_ROOT}（${N} 个 attribution 文件）"; HR=$((HR + 1))
-    else blk "AIME ${AIME_ROOT} 存在但没有 attribution 文件（等数据搬过来）"; fi
-  else bad "AIME 根不存在：$AIME_ROOT"; fi
-fi
-(( HR > 0 )) || { [[ ${#BLOCKED[@]} -gt 0 ]] || bad "渠道 ${CH} 没有可用的数据根（检查 WENCAI_ROOT / AIME_ROOT）"; }
-# 规整后的输入根（eval_input，trace 粒度）：只提供 question/session_id，缺了不阻塞，只降级
-if [[ ( "$CH" == "wencai" || "$CH" == "auto" ) && -n "${WENCAI_CASES_ROOT:-}" ]]; then
-  [[ -d "$WENCAI_CASES_ROOT" ]] && ok "问财输入根 ${WENCAI_CASES_ROOT}" \
-    || warn "问财输入根不存在：${WENCAI_CASES_ROOT}（ingest 退回归因自带 question）"
-fi
-if [[ ( "$CH" == "aime" || "$CH" == "auto" ) && -n "${AIME_CASES_ROOT:-}" ]]; then
-  [[ -d "$AIME_CASES_ROOT" ]] && ok "AIME 输入根 ${AIME_CASES_ROOT}" \
-    || warn "AIME 输入根不存在：${AIME_CASES_ROOT}（ingest 退回归因自带 question）"
-fi
-if [[ -n "${CASE_INDEX_ROOT:-}" ]]; then
-  [[ -d "$CASE_INDEX_ROOT" ]] && ok "索引目录 ${CASE_INDEX_ROOT}" || warn "索引目录不存在，会新建：$CASE_INDEX_ROOT"
-else
-  warn "没设 CASE_INDEX_ROOT：跑完后不会重建 badcase/goldencase 清单"
-fi
+  HR=0
+  if [[ -n "${WENCAI_ROOT:-}" ]]; then
+    # 只数真正会被扫描到的目录：.delivery/.runs 这类状态目录在 ceph 上可能有几十万个小文件，
+    # find 全树遍历会把预检拖成几分钟（2026-11-09 实测），所以先 prune 掉再数。
+    N=$(find "$WENCAI_ROOT" \( -name '.*' -o -name cluster -o -name comparison -o -name criteria \) -prune -o -name '*attribution*.jsonl' -print 2>/dev/null | grep -vE '/(\.|cluster|comparison|criteria)' | wc -l | tr -d ' ')
+    if [[ -d "$WENCAI_ROOT" ]]; then
+      if [[ "$N" -gt 0 ]]; then ok "问财 ${WENCAI_ROOT}（${N} 个 attribution 文件）"; HR=$((HR + 1))
+      else blk "问财 ${WENCAI_ROOT} 存在但没有 attribution 文件（等数据）"; fi
+    else bad "问财根不存在：$WENCAI_ROOT"; fi
+  fi
+  (( HR > 0 )) || { [[ ${#BLOCKED[@]} -gt 0 ]] || bad "渠道 ${CH} 没有可用的数据根（检查 WENCAI_ROOT）"; }
+  # 规整后的输入根（eval_input，trace 粒度）：只提供 question/session_id，缺了不阻塞，只降级
+  if [[ -n "${WENCAI_CASES_ROOT:-}" ]]; then
+    [[ -d "$WENCAI_CASES_ROOT" ]] && ok "问财输入根 ${WENCAI_CASES_ROOT}" \
+      || warn "问财输入根不存在：${WENCAI_CASES_ROOT}（ingest 退回归因自带 question）"
+  fi
+  if [[ -n "${CASE_INDEX_ROOT:-}" ]]; then
+    [[ -d "$CASE_INDEX_ROOT" ]] && ok "索引目录 ${CASE_INDEX_ROOT}" || warn "索引目录不存在，会新建：$CASE_INDEX_ROOT"
+  else
+    warn "没设 CASE_INDEX_ROOT：跑完后不会重建 badcase/goldencase 清单"
+  fi
 fi
 
 echo "[5/8] 归类网关"
@@ -225,7 +233,7 @@ elif (( ${#BLOCKED[@]} )); then
   echo "环境就绪，但还不许开跑，等待外部条件："
   for b in "${BLOCKED[@]}"; do echo "  - $b"; done
 else
-  if [[ "$CH" == "aime" && "${CLUSTER_BACKEND:-files}" == "pg" ]]; then
+  if [[ "$CH" == "aime" ]]; then
     echo "预检通过，可以开跑：python3 bin/pg_cluster.py incremental"
   else
     echo "预检通过，可以开跑：bin/run_trees.sh"

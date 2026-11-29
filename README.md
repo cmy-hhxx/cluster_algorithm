@@ -7,15 +7,14 @@
 - **独立可移植模块**：[`cluster_pkg/`](cluster_pkg/README.md) 零第三方强依赖，外部项目只需配置 OpenAI 协议端点（兼容 Responses / Chat Completions）与既有聚类树目录，一条命令 `python cluster_pkg/run_cluster.py -c config.yaml`（或直接 `import cluster_pkg`）即可运行全量/增量聚类与 `--prune` 脏数据清理，并支持未知组件与新叶自适应创建；运行 `python3 bin/pack_cluster_pkg.py` 一键生成可分发的 `.whl` 与 `.tar.gz`。
 - **双机生产渠道**：AIME 在**弗吉尼亚**（`aime_rsi_data`，`aime_fast` / `aime_expert`），问财在**乌兰察布**（`eval_data`，4 + 6 棵树）；两个渠道不交叉、不合并。
 
-## 当前状态（2026-11-27 CST）
+## 当前状态（2026-11-29 CST）
 
-| 树 | 条目（PG 最新有效） | 叶子 | L4 | 后端 | 校验 |
-|---|---:|---:|---:|---|---|
-| `aime_fast` | 515,799 | 177 | 42 | PG 16 + Zstd | `err=0 / mismatch=0` |
-| `aime_expert` | 173,319 | 178 | 42 | PG 16 + Zstd | `err=0 / mismatch=0` |
+| 树 | 后端 | 校验 |
+|---|---|---|
+| `aime_fast` / `aime_expert`（动态模型发现） | PG 16 + Data Core HTTP | `err=0 / mismatch=0` |
 
-- 版本 **4.7.0**；基础分类法 **181 叶**，**12 个高影响叶子已下钻到 L4（42 个子类）**。
-- **AIME 弗吉尼亚已切至 PG-Native**：以 PostgreSQL 16 `public.eval_problems` 为唯一状态真源，不再扫旧 `.jsonl` 与维护本地 `run_merged` 基线；守护进程每 **15 分钟**增量回填（`POST /api/v1/data-core/clusters/bind`），每日 CST 04:00 窗口（及新命中休眠叶时）自动发布整树快照到 `/mnt/aime_eval_ssd/1_aime/cluster_tree/<model>/v<ver>_<date>/`（维护 `current` 软链）；接手生产先看 **[docs/handoff.md](docs/handoff.md)**。
+- 版本 **4.8.0**；基础分类法 **181 叶**，**12 个高影响叶子已下钻到 L4（42 个子类）**。
+- **AIME 弗吉尼亚全量收口至 Data Core HTTP**：增量/L4 拉取、毒丸隔离、重入队、状态查询与树元数据发版全部走 `DATA_CORE_URL/api/v1/data-core/*`（支持纯密钥 `DATA_CORE_API_TOKEN` 跨机 Bearer 鉴权，`.deploy/env.sh` 强制 `chmod 600`）；守护进程每 **15 分钟**轮询 `/clusters/claim` → `/clusters/bind` & `/clusters/fail`，每日 CST 04:00 窗口（及新命中休眠叶时）用本地只读流式游标生成 10 件静态交付物并调 `POST /clusters/publish` 发版；动态评测集已迁回 `eval_data_server/dynamic_bench/`。接手生产先看 **[docs/handoff.md](docs/handoff.md)**。
 
 ## 文档
 
@@ -66,7 +65,6 @@ python3 bin/pg_cluster.py publish
 cluster_algorithm/
 ├── README.md                 唯一根入口
 ├── cluster_pkg/              独立可移植聚类模块（内置分类法、自适应建叶、CLI + Python API）
-├── bench_module/             动态评测集分层抽样与发版前 AB 切片模块（独立只读）
 ├── docs/                     项目文档（每份 ≤300 行）
 ├── bin/                      生产流水线：归类 / 聚合 / L4 / 预检 / 守护 / 索引
 ├── taxonomy/                 分类法真源：inventory / stages / l4_nodes / INV_S*.md / MATRIX

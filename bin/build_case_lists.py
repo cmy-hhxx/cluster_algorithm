@@ -14,11 +14,11 @@
   - 归因：--attr-root 下的 *attribution*.jsonl（problem + severity），按 trace_id 聚合；
   - 身份：--cases-root（eval_input）里的 question/session_id/request_time/batch_id。
 
-用法：
-  python3 bin/build_case_lists.py --channel aime \
-      --attr-root  /mnt/aime_eval_ssd/1_aime/eval_output \
-      --cases-root /mnt/aime_eval_ssd/1_aime/eval_input \
-      --out        /mnt/aime_eval_ssd
+用法（仅问财文件模式；AIME 已切换至 PG 16 / Data Core，不再生成 badcase/goldencase_aime.jsonl）：
+  python3 bin/build_case_lists.py --channel wencai \
+      --attr-root  /mnt/fin_bench/code_and_clean_data/datasets/0_wencai/eval_output \
+      --cases-root /mnt/fin_bench/code_and_clean_data/datasets/0_wencai/eval_input \
+      --out        /mnt/fin_bench/code_and_clean_data/datasets
 
 输出：
   <out>/badcase_<渠道>.jsonl
@@ -34,7 +34,7 @@ SKIP = {'.runs', '.delivery', '.archive', '.git', '.staging', 'cluster',
         'comparison', 'criteria', '__pycache__'}
 # 上游整理 eval_output 时会留 `0_daily_eval-pre-split-<时间戳>` 之类的备份目录（里面是重复文件），
 # 这些不是输入：按前缀跳过，否则同一 trace 会被重复计入 case 统计。
-SKIP_PREFIX = ('0_daily_eval-pre', '1_lost_user_eval-pre', '.bak', 'backup')
+SKIP_PREFIX = ('0_daily_eval-pre', '.bak', 'backup')
 BAD_SEV = {'P0', 'P1'}
 SEV_ORDER = {'P0': 0, 'P1': 1, 'P2': 2, 'P3': 3, 'P4': 4, '': 9}
 
@@ -134,6 +134,8 @@ def main():
     ap.add_argument('--cases-root', default='', help='eval_input 根（trace 粒度，提供 question/session_id）')
     ap.add_argument('--out', required=True, help='清单输出目录')
     a = ap.parse_args()
+    if a.channel == 'aime':
+        sys.exit('AIME 渠道已切换至 PG 16 + Data Core 原生模式，不再生成 badcase/goldencase_aime.jsonl')
 
     attr_root = os.path.abspath(a.attr_root)
     if not os.path.isdir(attr_root):

@@ -1,33 +1,30 @@
 #!/usr/bin/env bash
-# 按渠道跑聚类。渠道、数据根都由环境变量/参数决定，树由目录自动发现。
+# 问财渠道文件模式聚类流水线（仅保留给问财 channel_daemon.sh wencai）。
 #   全量：init → classify → finish → 拷到 <交付目录>（4.4 起不再产出 src_map，定位只认 trace_id/session_id）
 #   增量：ingest → make_delta（只取未归类）→ chunk → classify → merge → finish → 交付 → 索引
 #
-# 两个渠道分开跑（2026-11-03 起，各一台机器）：
-#   问财  <WENCAI_ROOT>/<组>/<model>            交付 <组>/cluster/<model>/
-#   AIME  <AIME_ROOT>/{0_daily_eval,1_lost_user_eval}/<model>
-#         日常 + 流失合成一棵树（软链到 runs/_src/<树>/{daily,lost}/，ingest 只吃单目录）
-#         交付 <AIME_ROOT>/cluster/<model>/
-#   其中 WENCAI_ROOT=<...>/0_wencai/eval_output、AIME_ROOT=<...>/1_aime/eval_output。
-#   树由 bin/discover_trees.py 扫目录发现，新增 model 不用改代码。
+# 注：AIME 渠道已切换至 PG 16 + Data Core HTTP 原生模式（python3 bin/pg_cluster.py），不再走本脚本。
+#
+# 问财目录约定：
+#   输入  <WENCAI_ROOT>/<组>/<model>            交付 <组>/cluster/<model>/
+#   其中 WENCAI_ROOT=<...>/0_wencai/eval_output，树由 bin/discover_trees.py 自动扫目录发现。
 #
 # 根怎么定（优先级从高到低）：
-#   1) 环境变量 WENCAI_ROOT / AIME_ROOT / *_CASES_ROOT / CASE_INDEX_ROOT（写在 .deploy/env.sh 里）
-#   2) 位置参数 <datasets_root>：问财 <DS>/0_wencai/eval_output、AIME <DS>/1_aime/eval_output，
-#      索引写 <DS>（拆分前的单根布局仍可用）
+#   1) 环境变量 WENCAI_ROOT / WENCAI_CASES_ROOT / CASE_INDEX_ROOT（写在 .deploy/env.sh 里）
+#   2) 位置参数 <datasets_root>：<DS>/0_wencai/eval_output、索引写 <DS>
 #
 # 基线约定：每棵树一个「当前全量状态」目录 runs/<树>/run_merged（跑过增量）或 run（只跑过全量）。
 #   增量时若基线不存在 → 自动退回全量（--no-full-fallback 则直接报错退 3）。
 #
 # 用法：
 #   bin/run_trees.sh [<datasets_root>] [--incremental] [--rebuild] [--concurrency N] [--only a,b]
-#                    [--channel wencai|aime] [--dry-run] [--no-deliver] [--no-full-fallback]
+#                    [--channel wencai] [--dry-run] [--no-deliver] [--no-full-fallback]
 #   --rebuild：全量重新 ingest，但按 (trace_id, problem_index) 复用上一版判定（只归类新增/变更条目），
-#              用于换了身份口径/交付格式之后重建树，避免 20 万条重判漂移。
+#              用于换了身份口径/交付格式之后重建树，避免重判漂移。
 #
 # 例：
-#   bin/run_trees.sh                                             # 只跑 .deploy/env.sh 那个渠道的全部树
-#   bin/run_trees.sh --channel aime --incremental --no-full-fallback
+#   bin/run_trees.sh                                             # 跑 .deploy/env.sh 配置的问财全部树
+#   bin/run_trees.sh --channel wencai --incremental --no-full-fallback
 #   bin/run_trees.sh <DS> --channel wencai                       # 兼容旧的单根用法
 #   bin/run_trees.sh --only wencai_a_fast                        # 只跑一棵
 set -euo pipefail
@@ -73,22 +70,25 @@ run_l4() {  # $1=run 目录
 
 if [[ -n "$DS" ]]; then
   WENCAI_ROOT=${WENCAI_ROOT:-$DS/0_wencai/eval_output}
-  AIME_ROOT=${AIME_ROOT:-$DS/1_aime/eval_output}
   CASE_INDEX_ROOT=${CASE_INDEX_ROOT:-$DS}
   WENCAI_CASES_ROOT=${WENCAI_CASES_ROOT:-$DS/0_wencai/eval_input}
-  AIME_CASES_ROOT=${AIME_CASES_ROOT:-$DS/1_aime/eval_input}
 fi
-CH=${CH_FLAG:-${CLUSTER_CHANNEL:-auto}}
+CH=${CH_FLAG:-${CLUSTER_CHANNEL:-wencai}}
+[[ "$CH" == "auto" ]] && CH=wencai
+if [[ "$CH" == "aime" ]]; then
+  echo "ERROR AIME 渠道已切换至 PG 16 + Data Core HTTP 原生模式，请使用：python3 bin/pg_cluster.py incremental" >&2
+  exit 2
+fi
 # 缺叶候选日志：写 logs/ 下（不随 run 目录清理），按渠道分开，classify 追加写
 export CLUSTER_REPAIR_LOG="$ROOT/logs/missing_leaf_${CH}.jsonl"
 
 WORK="$ROOT/runs"
 VER=$(python3 -c "import json;print(json.load(open('VERSION.json'))['version'])")
 # 规整后的输入根（eval_input，trace 粒度）：只提供 question/session_id/request_time，不含 problem
-if [[ "$CH" == "wencai" ]]; then CASES_ROOT=${WENCAI_CASES_ROOT:-}; elif [[ "$CH" == "aime" ]]; then CASES_ROOT=${AIME_CASES_ROOT:-}; else CASES_ROOT=""; fi
+CASES_ROOT=${WENCAI_CASES_ROOT:-}
 CASES_INDEX=""
 [[ -n "$CASES_ROOT" && -n "${CASE_INDEX_ROOT:-}" ]] && CASES_INDEX="$CASE_INDEX_ROOT/cases_${CH}.jsonl"
-if [[ "$CH" == "wencai" ]]; then ART_ROOT=${WENCAI_ROOT:-}; elif [[ "$CH" == "aime" ]]; then ART_ROOT=${AIME_ROOT:-}; else ART_ROOT=""; fi
+ART_ROOT=${WENCAI_ROOT:-}
 LEDGER="$WORK/_runs.jsonl"
 
 # 同一时刻只允许一批在跑（守护与手动撞车时，后到的直接让路）
@@ -137,9 +137,7 @@ if [[ $DRY -eq 0 ]]; then check_gateways || exit $?; fi
 
 # 树清单：tree<TAB>channel<TAB>src<TAB>deliver<TAB>src_root
 ROWS=$(python3 bin/discover_trees.py --channel "$CH" \
-  ${WENCAI_ROOT:+--wencai-root "$WENCAI_ROOT"} \
-  ${AIME_ROOT:+--aime-root "$AIME_ROOT"} \
-  --staging "$WORK/_src") || { echo "树发现失败（channel=${CH}，WENCAI_ROOT=${WENCAI_ROOT:-未设}，AIME_ROOT=${AIME_ROOT:-未设}）" >&2; exit 3; }
+  ${WENCAI_ROOT:+--wencai-root "$WENCAI_ROOT"}) || { echo "树发现失败（channel=${CH}，WENCAI_ROOT=${WENCAI_ROOT:-未设}）" >&2; exit 3; }
 
 # case 身份索引：eval_input 148G，全量扫一次十几分钟，不能每轮都做。
 # 规则：缺失 / 超过 TTL 才重建；其余轮次直接用旧索引，新 trace 查不到身份时 ingest 会退回

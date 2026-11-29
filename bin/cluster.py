@@ -166,13 +166,9 @@ def bad_case_id(channel, question, request_time):
 
 
 def guess_channel(path):
-    """从路径推渠道。注意 AIME 的基线 src_path 指向 runs/_src/aime_* 软链目录，
-    里面没有 1_aime 字样，所以还要按 aime 这个词和 staging 目录名兜一层。"""
-    p = path.replace('\\', '/')
-    low = p.lower()
-    if '/1_aime/' in p or p.startswith('1_aime/') or 'aime' in low:
-        return 'aime'
-    return 'wencai'
+    """从输入路径推渠道（仅文件模式 ingest 未显式传 --channel 时兜底，默认 wencai）。"""
+    low = path.replace('\\', '/').lower()
+    return 'aime' if 'aime' in low else 'wencai'
 
 
 def taxonomy(dir_=None):

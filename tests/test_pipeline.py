@@ -45,12 +45,12 @@ class PipelineEndToEndTest(unittest.TestCase):
             fh.write(json.dumps({
                 "trace_id": "t0", "session_id": "s0",
                 "question": "茅台近三年营收是多少", "request_time": "2026-10-01 08:00:00",
-                "batch_id": "2026-10-01", "model": "aime_fast",
+                "batch_id": "2026-10-01", "model": "a_fast",
             }, ensure_ascii=False) + "\n")
 
         run1 = os.path.join(self.tmp, "run1")
         out1 = os.path.join(self.tmp, "out1")
-        _run(["bash", "run.sh", "init", os.path.join(HERE, "fixture", "attribution.jsonl"), run1, cases_p, "aime"])
+        _run(["bash", "run.sh", "init", os.path.join(HERE, "fixture", "attribution.jsonl"), run1, cases_p, "wencai"])
 
         path_map = {"finquery": "S3.M3.2.4", "planner-search": "S2.M2.4", "答案合成": "S9.M6.4"}
         for f in glob.glob(os.path.join(run1, "assign", "*.jsonl")):
@@ -99,7 +99,7 @@ class PipelineEndToEndTest(unittest.TestCase):
         delta = os.path.join(self.tmp, "run_delta")
         merged = os.path.join(self.tmp, "run_merged")
         out2 = os.path.join(self.tmp, "out2")
-        _run([sys.executable, "bin/cluster.py", "ingest", "--input", attr2, "--out", run_new, "--channel", "aime"])
+        _run([sys.executable, "bin/cluster.py", "ingest", "--input", attr2, "--out", run_new, "--channel", "wencai"])
         _run([sys.executable, "bin/make_delta.py", "--old", run1, "--new", run_new, "--out", delta])
         with open(os.path.join(delta, "stats.json"), encoding="utf-8") as fh:
             self.assertEqual(json.load(fh)["delta"], 2)
@@ -154,7 +154,7 @@ class SessionFillAndPruneTest(unittest.TestCase):
                     rec["session_meta"]["session_id"] = sid
                 fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
         out = os.path.join(self.tmp, "run")
-        _run([sys.executable, "bin/cluster.py", "ingest", "--input", src, "--out", out, "--channel", "aime"])
+        _run([sys.executable, "bin/cluster.py", "ingest", "--input", src, "--out", out, "--channel", "wencai"])
         with open(os.path.join(out, "stats.json"), encoding="utf-8") as fh:
             stats = json.load(fh)
         self.assertEqual(stats["session_filled"], 3)
@@ -192,6 +192,34 @@ class SessionFillAndPruneTest(unittest.TestCase):
             rec = json.loads(fh.read().strip())
         self.assertEqual(rec["dropped_items"], 2)
         self.assertEqual(rec["left_items"], 2)
+
+
+class ChannelBoundaryTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="test_ch_bound_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_wencai_discover_works_and_legacy_aime_file_mode_is_rejected(self):
+        wc_model_dir = os.path.join(self.tmp, "0_daily_eval", "a_fast")
+        os.makedirs(wc_model_dir, exist_ok=True)
+        shutil.copy2(os.path.join(HERE, "fixture", "attribution.jsonl"), os.path.join(wc_model_dir, "attribution.jsonl"))
+
+        out = _run([sys.executable, "bin/discover_trees.py", "--channel", "wencai", "--wencai-root", self.tmp])
+        fields = out.strip().split("\t")
+        self.assertEqual(fields[0], "wencai_a_fast")
+        self.assertEqual(fields[1], "wencai")
+
+        for cmd in (
+            [sys.executable, "bin/discover_trees.py", "--channel", "aime"],
+            ["bash", "bin/run_trees.sh", "--channel", "aime", "--dry-run"],
+            [sys.executable, "bin/build_cases_index.py", "--channel", "aime", "--root", self.tmp, "--out", self.tmp],
+            [sys.executable, "bin/build_case_lists.py", "--channel", "aime", "--attr-root", self.tmp, "--out", self.tmp],
+        ):
+            r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0, f"应拒绝旧 AIME 文件模式: {cmd}")
+            self.assertIn("PG 16", r.stderr)
 
 
 if __name__ == "__main__":

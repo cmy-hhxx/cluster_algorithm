@@ -3,7 +3,7 @@
 #
 # 做什么（全部幂等，已就绪时毫秒级退出）：
 #   0. 若存在 runs/.daemon_pause 维护标记，直接退出（不与人工维护打架）。
-#   1. 校验 5003 data-core health 可达（容器刚重建 PG 还在 PITR 时不抢跑）。
+#   1. 校验 Data Core 5003 health 可达（容器刚重建 PG 还在 PITR 时不抢跑，支持 DATA_CORE_URL + Bearer Token）。
 #   2. 确保 /opt/cluster-venv 存在且开启 --system-site-packages 并可 import PIL/psycopg/zstandard。
 #   3. 确保系统时区 tzdata 就绪（TZ=Asia/Shanghai 必须为 CST，保证每日 04:00 发版窗口准确）。
 #   4. 确保 tmux 就绪并拉起 cluster-incr-aime 与 cluster-watch-aime（不重启已存活会话）。
@@ -36,7 +36,6 @@ fi
 
 VENV=${VA_VENV:-/opt/cluster-venv}
 PG_CORE=${PG_DATA_CORE_PATH:-/opt/pg_data_core}
-HEALTH_URL=${DATA_CORE_HEALTH_URL:-http://127.0.0.1:5003/api/v1/data-core/health}
 PIP_INDEX=${CLUSTER_PIP_INDEX:-https://mirrors.aliyun.com/pypi/simple/}
 
 log() { echo "[$(date '+%F %T')] [ensure] $*"; }
@@ -67,14 +66,24 @@ if (( CHECK_ONLY )); then
   exit 1
 fi
 
-# 1. 容器刚重启时先等 5003 + PG 就绪，不抢跑
+# 1. 加载 .deploy/env.sh 并等待 Data Core 5003 就绪（不抢跑）
 if [[ ! -f "$ROOT/.deploy/env.sh" ]]; then
   log "WARN 缺少 .deploy/env.sh，暂无法拉起（请从本机执行 ./deploy_local.sh aime）"
   exit 1
 fi
-H_CODE=$(curl -s -m 4 --noproxy '*' -o /dev/null -w '%{http_code}' "$HEALTH_URL" 2>/dev/null || echo 000)
+# shellcheck disable=SC1091
+source "$ROOT/.deploy/env.sh"
+PG_CORE=${PG_DATA_CORE_PATH:-$PG_CORE}
+
+DATA_CORE_BASE=$(python3 -c "import sys; sys.path.insert(0, 'bin'); import pg_cluster as P; print(P.resolve_data_core_url())" 2>/dev/null || echo "${DATA_CORE_URL:-http://127.0.0.1:5003}")
+HEALTH_URL="${DATA_CORE_BASE%/}/api/v1/data-core/health"
+AUTH_ARGS=()
+if [[ -n "${DATA_CORE_API_TOKEN:-}" ]]; then
+  AUTH_ARGS=(-H "Authorization: Bearer ${DATA_CORE_API_TOKEN}")
+fi
+H_CODE=$(curl -s -m 4 --noproxy '*' "${AUTH_ARGS[@]}" -o /dev/null -w '%{http_code}' "$HEALTH_URL" 2>/dev/null || echo 000)
 if [[ "$H_CODE" != "200" ]]; then
-  log "等待 5003 data-core 就绪（当前 HTTP ${H_CODE}），稍后重试"
+  log "等待 5003 data-core 就绪（当前 HTTP ${H_CODE}：${HEALTH_URL}），稍后重试"
   exit 0
 fi
 
@@ -108,10 +117,7 @@ if ! command -v tmux >/dev/null 2>&1; then
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends tmux
 fi
 
-# 4. 加载环境并拉起缺失的 tmux 会话（绝不杀已有会话；关闭锁 fd 8 防止泄漏给子守护）
-# shellcheck disable=SC1091
-source "$ROOT/.deploy/env.sh"
-
+# 4. 拉起缺失的 tmux 会话（绝不杀已有会话；关闭锁 fd 8 防止泄漏给子守护）
 if ! tmux has-session -t cluster-incr-aime 2>/dev/null; then
   log "拉起 tmux 会话 cluster-incr-aime（间隔 ${CLUSTER_INTERVAL:-900}s，并发 ${CLUSTER_CONCURRENCY:-4}）"
   tmux new -d -s cluster-incr-aime \

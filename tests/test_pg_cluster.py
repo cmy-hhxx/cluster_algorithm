@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""PG-Native AIME 聚类流水线确定性回归测试（零外网、零真实 PG 依赖）。"""
+"""PG 16 + Data Core HTTP 原生聚类流水线确定性回归测试（v4.8.0，零外网、零真实 PG/5003 依赖）。"""
 from __future__ import annotations
 
 import datetime
+import io
 import json
 import os
 import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "bin"))
@@ -18,49 +20,149 @@ import cluster as C  # noqa: E402
 import pg_cluster as PG  # noqa: E402
 
 
-class FakePGBackend:
-    """内存桩：模拟 PG 16 查询、Zstd pread、5003 /clusters/bind 与 writers publish-cluster。"""
+class FakeDataCoreBackend:
+    """内存桩：完整模拟 5003 Data Core HTTP 租约状态机 + 本地 publish 只读游标。"""
 
-    def __init__(self, rows=None, blobs=None, tree_info=None, bound_rows=None, latest_ts=None):
-        self.rows = list(rows or [])
+    def __init__(
+        self,
+        *,
+        data_root: str,
+        pending_rows=None,
+        l4_rows=None,
+        blobs=None,
+        trees=None,
+        bound_rows=None,
+        models=None,
+    ):
+        self.base_url = "http://127.0.0.1:5003"
+        self.data_root = data_root
         self.blobs = dict(blobs or {})
-        self.tree_info = tree_info
         self.bound_rows = list(bound_rows or [])
-        self.latest_ts = latest_ts
+        self.trees = list(trees or [])
+        self.models = list(models or [])
+
+        # 模拟 eval_problems 队列状态机
+        self.queue: dict[int, dict] = {}
+        self.statuses: dict[int, str] = {}
+        self.attempts: dict[int, int] = {}
+        for r in pending_rows or []:
+            pid = int(r["problem_id"])
+            self.queue[pid] = dict(r)
+            self.statuses[pid] = "pending"
+            self.attempts[pid] = 0
+
+        self.l4_queue: dict[int, dict] = {}
+        self.l4_statuses: dict[int, str] = {}
+        for r in l4_rows or []:
+            pid = int(r["problem_id"])
+            self.l4_queue[pid] = dict(r)
+            self.l4_statuses[pid] = "clustered"
+
         self.pread_calls = []
+        self.claim_calls = []
         self.bind_calls = []
+        self.fail_calls = []
+        self.requeue_calls = []
         self.publish_calls = []
-        self.l4_rows = []
+        self.query_clusters_rows = []
+        self.traces_items = []
+        self.details_by_input = {}
 
-    def pread_attr(self, rel_path: str, offset: int, length: int):
-        key = (rel_path, int(offset), int(length))
-        self.pread_calls.append(key)
-        if key not in self.blobs:
-            raise FileNotFoundError(f"missing blob {key}")
-        return self.blobs[key]
+    def health_check(self):
+        return {"ok": True, "pg": "ok", "counts": {"latest_seq": 100}}
 
-    def current_tree_info(self, model: str):
-        return self.tree_info
+    def get_monitor_summary(self, models=None):
+        ms = models or self.models or sorted({r["model"] for r in self.bound_rows} | {r["model"] for r in self.queue.values()})
+        out = []
+        for m in ms:
+            pending = sum(1 for pid, r in self.queue.items() if r["model"] == m and self.statuses[pid] == "pending")
+            bound = sum(1 for r in self.bound_rows if r["model"] == m)
+            out.append({"name": m, "total_problems": bound + pending, "clustered_problems": bound, "pending_problems": pending})
+        return {"cluster": {"models": out}}
 
-    def latest_clustered_at(self, model: str):
-        return self.latest_ts
+    def list_cluster_trees(self, *, model=None, current_only=True, include_nodes=False):
+        res = [t for t in self.trees if not model or t.get("model") == model]
+        if include_nodes:
+            return res
+        return [{k: v for k, v in t.items() if k != "nodes"} for t in res]
 
-    def model_counts(self, model: str):
-        bound = len(self.bound_rows) + sum(len(c["bindings"]) for c in self.bind_calls)
-        return {"total": bound, "bound": bound, "unclustered": 0, "l4_bound": 0}
+    def current_tree_info(self, model: str, *, include_nodes: bool = True):
+        for t in self.trees:
+            if t.get("model") == model:
+                node_codes = {n["code"] for n in (t.get("nodes") or []) if n.get("code")} if include_nodes else set()
+                return {**t, "node_codes": node_codes}
+        return None
 
-    def fetch_unclustered(self, model: str, limit: int = 5000):
-        return self.rows[:limit] if limit else list(self.rows)
+    def discover_models(self):
+        if self.models:
+            return list(self.models)
+        return sorted({r["model"] for r in self.bound_rows} | {r["model"] for r in self.queue.values()})
 
-    def fetch_l4_candidates(self, model: str, leaves, *, force: bool = False, limit: int = 5000):
-        return self.l4_rows[:limit] if limit else list(self.l4_rows)
+    def model_cluster_stats(self, models=None):
+        s = self.get_monitor_summary(models)
+        return {
+            m["name"]: {
+                "total": m["total_problems"],
+                "bound": m["clustered_problems"],
+                "pending": m["pending_problems"],
+            }
+            for m in s["cluster"]["models"]
+        }
 
-    def sessions_all_count(self, model: str) -> int:
-        return len({C.usable_sid(r.get("session_id")) or r["trace_id"] for r in self.bound_rows}) + 5
+    def query_clusters(self, *, models=None, group_by="l4", limit=2000):
+        return list(self.query_clusters_rows)
 
-    def iter_bound_problems(self, model: str, itersize: int = 10000):
-        for r in self.bound_rows:
-            yield dict(r)
+    def query_traces(self, *, models=None, cluster_code=None, is_clustered=None, limit=50, offset=0):
+        return {"total": len(self.traces_items), "limit": limit, "offset": offset, "items": list(self.traces_items[:limit])}
+
+    def get_detail(self, input_id: int, *, text_mode="raw"):
+        return dict(self.details_by_input.get(int(input_id), {}))
+
+    def claim_clusters(
+        self,
+        model: str,
+        *,
+        worker_id: str,
+        mode: str = "l3",
+        l3_leaves=None,
+        force_l4: bool = False,
+        limit: int = 500,
+        lease_seconds: int = 1800,
+        include_payload: bool = True,
+    ):
+        self.claim_calls.append(
+            {
+                "model": model,
+                "worker_id": worker_id,
+                "mode": mode,
+                "l3_leaves": list(l3_leaves) if l3_leaves else None,
+                "force_l4": force_l4,
+                "limit": limit,
+                "lease_seconds": lease_seconds,
+                "include_payload": include_payload,
+            }
+        )
+        claimed = []
+        if mode == "l3":
+            for pid in sorted(self.queue):
+                if len(claimed) >= limit:
+                    break
+                r = self.queue[pid]
+                if r["model"] == model and self.statuses[pid] == "pending":
+                    self.statuses[pid] = "claimed"
+                    row = dict(r)
+                    if not include_payload:
+                        row.pop("problem_detail", None)
+                    claimed.append(row)
+        else:
+            for pid in sorted(self.l4_queue):
+                if len(claimed) >= limit:
+                    break
+                r = self.l4_queue[pid]
+                if r["model"] == model and self.l4_statuses[pid] == "clustered":
+                    self.l4_statuses[pid] = "claimed"
+                    claimed.append(dict(r))
+        return claimed
 
     def bind_clusters(self, bindings, *, tree_id=None, cluster_version=None, data_cutoff=None, batch_size=500):
         self.bind_calls.append(
@@ -72,33 +174,104 @@ class FakePGBackend:
                 "batch_size": batch_size,
             }
         )
+        for b in bindings:
+            pid = int(b["problem_id"])
+            if pid in self.statuses:
+                self.statuses[pid] = "clustered"
+            if pid in self.l4_statuses:
+                self.l4_statuses[pid] = "clustered"
         return {"updated": len(bindings), "changes_emitted": len(bindings)}
 
-    def publish_via_writer(self, model: str, cluster_dir: str, *, release_tag=None, skip_bind=True):
-        files = sorted(os.listdir(cluster_dir))
+    def fail_clusters(self, worker_id: str, items, *, batch_size: int = 1000):
+        self.fail_calls.append({"worker_id": worker_id, "items": list(items)})
+        results = []
+        for it in items:
+            pid = int(it["problem_id"])
+            st = it["status"]
+            if pid in self.statuses:
+                if st == "failed":
+                    self.attempts[pid] = self.attempts.get(pid, 0) + 1
+                    max_att = int(it.get("max_attempts") or 3)
+                    self.statuses[pid] = "failed" if self.attempts[pid] >= max_att else "pending"
+                else:
+                    self.statuses[pid] = st
+            if pid in self.l4_statuses:
+                self.l4_statuses[pid] = "clustered" if st == "pending" else st
+            results.append({"problem_id": pid, "applied": True, "cluster_status": self.statuses.get(pid, st)})
+        return {"updated": len(results), "results": results}
+
+    def requeue_clusters(self, *, model=None, models=None, statuses=None, problem_ids=None, limit=5000, dry_run=False):
+        self.requeue_calls.append(
+            {"model": model, "models": models, "statuses": statuses, "problem_ids": problem_ids, "limit": limit, "dry_run": dry_run}
+        )
+        target_statuses = set(statuses or ["unregistered", "failed"])
+        target_models = set(models or ([model] if model else []))
+        matched = []
+        for pid in sorted(self.queue):
+            r = self.queue[pid]
+            if target_models and r["model"] not in target_models:
+                continue
+            if problem_ids and pid not in set(problem_ids):
+                continue
+            if self.statuses[pid] in target_statuses:
+                matched.append(pid)
+                if not dry_run:
+                    self.statuses[pid] = "pending"
+                    self.attempts[pid] = 0
+        return {"requeued": len(matched), "problem_ids": matched, "dry_run": dry_run}
+
+    def publish_cluster_tree(
+        self,
+        *,
+        model: str,
+        tree_doc: dict,
+        release_tag=None,
+        verify_doc=None,
+        manifest_doc=None,
+        artifact_rel_dir=None,
+        set_current: bool = True,
+    ):
         self.publish_calls.append(
             {
                 "model": model,
-                "cluster_dir": cluster_dir,
                 "release_tag": release_tag,
-                "skip_bind": skip_bind,
-                "files": files,
+                "artifact_rel_dir": artifact_rel_dir,
+                "set_current": set_current,
+                "tree_doc": tree_doc,
+                "verify_doc": verify_doc,
+                "manifest_doc": manifest_doc,
             }
         )
         return {
-            "cmd": "publish-cluster",
-            "model": model,
             "tree_id": 99,
+            "model": model,
+            "version": tree_doc.get("version"),
             "release_tag": release_tag,
-            "nodes": 10,
-            "bound": 0 if skip_bind else len(self.bound_rows),
-            "changes_emitted": 0,
+            "is_current": set_current,
+            "nodes": 12,
+            "artifact_rel_dir": artifact_rel_dir,
         }
 
+    def pread_attr(self, rel_path: str, offset: int, length: int):
+        key = (rel_path, int(offset), int(length))
+        self.pread_calls.append(key)
+        if key not in self.blobs:
+            raise FileNotFoundError(f"missing blob {key}")
+        return self.blobs[key]
 
-def _sample_pg_row(
+    def sessions_all_count(self, model: str) -> int:
+        return len({C.usable_sid(r.get("session_id")) or r["trace_id"] for r in self.bound_rows}) + 5
+
+    def iter_bound_problems(self, model: str, itersize: int = 10000):
+        for r in self.bound_rows:
+            if r["model"] == model:
+                yield dict(r)
+
+
+def _sample_row(
     pid: int,
     *,
+    model: str = "aime_fast",
     trace_id: str = "t1",
     session_id: str = "s1",
     scope: str = "turn",
@@ -109,18 +282,19 @@ def _sample_pg_row(
     severity: str = "P1",
     cluster_code: str | None = None,
     is_edge: bool = False,
-    attr_rel: str = "eval_output/aime_fast/2026/1127/attribution_part_0000.jsonl.zst",
+    attr_rel: str = "eval_output/aime_fast/2026/1129/attribution_part_0000.jsonl.zst",
     attr_offset: int = 0,
     attr_len: int = 128,
     req_dt: datetime.datetime | None = None,
+    problem_detail: dict | None = None,
 ):
-    req_dt = req_dt or datetime.datetime(2026, 11, 27, 6, 0, 0, tzinfo=datetime.timezone.utc)
-    return {
+    req_dt = req_dt or datetime.datetime(2026, 11, 29, 6, 0, 0, tzinfo=datetime.timezone.utc)
+    row = {
         "problem_id": pid,
         "output_id": 100 + pid,
         "input_id": 200 + pid,
-        "model": "aime_fast",
-        "biz_day": datetime.date(2026, 11, 27),
+        "model": model,
+        "biz_day": datetime.date(2026, 11, 29),
         "trace_id": trace_id,
         "scope": scope,
         "turn_index": turn_index,
@@ -137,22 +311,26 @@ def _sample_pg_row(
         "attr_rel": attr_rel,
         "session_id": session_id,
         "user_id": "u1",
-        "batch_id": "2026-11-27",
+        "batch_id": "2026-11-29",
         "case_id": trace_id,
         "request_time": req_dt,
         "question_text": "AAPL 营收是多少",
     }
+    if problem_detail is not None:
+        row["problem_detail"] = problem_detail
+    return row
 
 
-class TestPGCluster(unittest.TestCase):
+class TestPGClusterHTTP(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="pg_cluster_test_")
+        self.tmp = tempfile.mkdtemp(prefix="pg_cluster_v48_")
+        self.data_root = os.path.join(self.tmp, "data_root")
+        os.makedirs(os.path.join(self.data_root, "cluster_tree"), exist_ok=True)
         self._orig_root = PG.ROOT
         self._orig_append_ledger = PG.append_ledger
         self.ledger_rows = []
         PG.ROOT = self.tmp
         PG.append_ledger = lambda row: self.ledger_rows.append(row)
-        # 确保本地测试能读到仓库的 VERSION.json 与 taxonomy/
         os.symlink(os.path.join(ROOT, "VERSION.json"), os.path.join(self.tmp, "VERSION.json"))
         os.symlink(os.path.join(ROOT, "taxonomy"), os.path.join(self.tmp, "taxonomy"))
 
@@ -161,129 +339,143 @@ class TestPGCluster(unittest.TestCase):
         PG.append_ledger = self._orig_append_ledger
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def test_hydrate_groups_by_frame_and_supports_session_scope(self):
-        rel = "eval_output/aime_fast/2026/1127/attribution_part_0000.jsonl.zst"
-        doc = {
-            "turns": [
-                {
-                    "problem": [
-                        {"component": "finquery", "label": "L0", "definition": "def0", "reason": "r0"},
-                        {"component": "finquery", "label": "L1", "definition": "def1", "reason": "r1"},
-                    ]
-                }
-            ],
-            "session_problem": [
-                {"component": "answer-synthesis", "label": "LS", "definition": "defS", "reason": "rS"}
-            ],
-        }
-        backend = FakePGBackend(blobs={(rel, 100, 500): doc})
-        rows = [
-            _sample_pg_row(1, scope="turn", turn_index=0, problem_index=0, attr_rel=rel, attr_offset=100, attr_len=500),
-            _sample_pg_row(2, scope="turn", turn_index=0, problem_index=1, attr_rel=rel, attr_offset=100, attr_len=500),
-            _sample_pg_row(3, scope="session", turn_index=0, problem_index=0, attr_rel=rel, attr_offset=100, attr_len=500),
-        ]
-        hydrated = PG.hydrate_problems_from_zst(rows, backend.pread_attr)
-        # 同一 Zstd 帧只解压 1 次
-        self.assertEqual(len(backend.pread_calls), 1)
-        self.assertEqual(hydrated[1]["definition"], "def0")
-        self.assertEqual(hydrated[2]["reason"], "r1")
-        self.assertEqual(hydrated[3]["definition"], "defS")
+    def test_resolve_data_core_url_priority(self):
+        rt_dir = os.path.join(self.data_root, ".runtime")
+        os.makedirs(rt_dir, exist_ok=True)
+        with open(os.path.join(rt_dir, "pg_endpoint.json"), "w", encoding="utf-8") as fh:
+            json.dump({"host": "10.244.166.137", "port": 5432}, fh)
 
-    def test_build_delta_quarantines_unregistered_and_fills_session_id(self):
-        rows = [
-            _sample_pg_row(10, component="finquery", session_id="None", trace_id="tr_10"),
-            _sample_pg_row(11, component="totally_unknown_widget_xyz_999", session_id="s11", trace_id="tr_11"),
-        ]
-        hydrated = {
-            10: {"definition": "SQL 执行超时", "reason": "timeout 30s"},
-            11: {"definition": "未知工具", "reason": "boom"},
-        }
-        valid, unreg = PG.build_delta_items(rows, hydrated)
-        self.assertEqual(len(valid), 1)
-        self.assertEqual(valid[0]["seq"], 10)
-        self.assertEqual(valid[0]["session_id"], "tr_10")  # "None" 兜底到 trace_id
-        self.assertEqual(valid[0]["definition"], "SQL 执行超时")
-        self.assertEqual(len(unreg), 1)
-        self.assertEqual(unreg[0]["component_raw"], "totally_unknown_widget_xyz_999")
-
-    def test_incremental_noop_skips_gateway_and_triggers_daily_publish(self):
-        now_ts = datetime.datetime(2026, 11, 27, 5, 0, 0, tzinfo=datetime.timezone.utc)
-        old_gen = datetime.datetime(2026, 11, 26, 4, 0, 0, tzinfo=datetime.timezone.utc)
-        rel = "a.zst"
-        bound = [
-            _sample_pg_row(
-                1,
-                component="finquery",
-                cluster_code="S3.M3.2.1",
-                attr_rel=rel,
-                attr_offset=0,
-                attr_len=10,
+        clean_env = {"DATA_CORE_URL": "", "DATA_CORE_BIND_URL": "", "DATA_CORE_HEALTH_URL": ""}
+        with mock.patch.dict(os.environ, clean_env, clear=False):
+            # 1) 显式参数最高优先，自动剥离 /api/v1/data-core 后缀
+            self.assertEqual(
+                PG.resolve_data_core_url("http://10.1.2.3:5003/api/v1/data-core/clusters/bind", self.data_root),
+                "http://10.1.2.3:5003",
             )
-        ]
-        blobs = {(rel, 0, 10): {"turns": [{"problem": [{"definition": "超限报错"}]}]}}
-        backend = FakePGBackend(
-            rows=[],
-            blobs=blobs,
-            bound_rows=bound,
-            latest_ts=now_ts,
-            tree_info={
-                "tree_id": 2,
-                "version": "4.4.21",
-                "release_tag": "v4.4.21_20261126",
-                "generated_at": old_gen,
-                "node_codes": {"S3.M3.2", "S3.M3.2.1"},
+            # 2) 未配 env 时回落到 .runtime/pg_endpoint.json 的 host + :5003
+            self.assertEqual(PG.resolve_data_core_url(None, self.data_root), "http://10.244.166.137:5003")
+            # 3) pg_endpoint.json 也不存在时回退 127.0.0.1:5003
+            self.assertEqual(PG.resolve_data_core_url(None, os.path.join(self.tmp, "missing")), "http://127.0.0.1:5003")
+
+        # 4) DATA_CORE_URL 优先于旧 DATA_CORE_BIND_URL 与 pg_endpoint.json
+        with mock.patch.dict(
+            os.environ,
+            {
+                "DATA_CORE_URL": "http://10.9.9.9:5003/",
+                "DATA_CORE_BIND_URL": "http://10.8.8.8:5003/api/v1/data-core/clusters/bind",
             },
-        )
+            clear=False,
+        ):
+            self.assertEqual(PG.resolve_data_core_url(None, self.data_root), "http://10.9.9.9:5003")
+
+    def test_http_json_bearer_token_and_prefix_warning(self):
+        captured_reqs = []
+
+        class _FakeResp:
+            def __init__(self, body: bytes):
+                self._body = body
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class _FakeOpener:
+            def open(self, req, timeout=None):
+                captured_reqs.append(req)
+                return _FakeResp(b'{"ok": true, "data": {"x": 1}}')
+
+        PG._TOKEN_PREFIX_WARNED = False
+        with (
+            mock.patch.dict(os.environ, {"DATA_CORE_API_TOKEN": "pure_secret_xyz"}, clear=False),
+            mock.patch("urllib.request.build_opener", return_value=_FakeOpener()),
+        ):
+            res = PG.http_json("http://127.0.0.1:5003/api/v1/data-core/health")
+        self.assertTrue(res["ok"])
+        self.assertEqual(captured_reqs[0].get_header("Authorization"), "Bearer pure_secret_xyz")
+
+        # 误带 admin: 前缀时输出明确 stderr 告警
+        PG._TOKEN_PREFIX_WARNED = False
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"DATA_CORE_API_TOKEN": "admin:bad_prefix"}, clear=False),
+            mock.patch("urllib.request.build_opener", return_value=_FakeOpener()),
+            mock.patch("sys.stderr", stderr_buf),
+        ):
+            PG.http_json("http://127.0.0.1:5003/api/v1/data-core/health")
+        self.assertIn("角色前缀", stderr_buf.getvalue())
+
+    def test_hydrate_prefers_http_payload_and_falls_back_to_zst_pread(self):
+        rel = "a.zst"
+        doc = {
+            "turns": [{"problem": [{"component": "finquery", "label": "L0", "definition": "def_zst", "reason": "r_zst"}]}],
+            "session_problem": [{"component": "answer-synthesis", "label": "LS", "definition": "def_sess", "reason": "r_sess"}],
+        }
+        backend = FakeDataCoreBackend(data_root=self.data_root, blobs={(rel, 100, 500): doc})
+        rows = [
+            _sample_row(1, problem_detail={"definition": "def_http", "reason": "r_http"}),
+            _sample_row(2, scope="turn", turn_index=0, problem_index=0, attr_rel=rel, attr_offset=100, attr_len=500),
+            _sample_row(3, scope="session", turn_index=0, problem_index=0, attr_rel=rel, attr_offset=100, attr_len=500),
+        ]
+        hydrated = PG.hydrate_claimed_rows(rows, backend)
+        self.assertEqual(hydrated[1]["definition"], "def_http")
+        self.assertEqual(hydrated[2]["definition"], "def_zst")
+        self.assertEqual(hydrated[3]["definition"], "def_sess")
+        # 行 1 走 HTTP payload 不调 pread；行 2/3 同帧只 pread 1 次
+        self.assertEqual(len(backend.pread_calls), 1)
+
+    def test_incremental_dry_run_is_strictly_readonly(self):
+        rows = [_sample_row(1, problem_detail={"definition": "d", "reason": "r"})]
+        backend = FakeDataCoreBackend(data_root=self.data_root, pending_rows=rows)
         gw_called = []
         res = PG.run_incremental_model(
             backend,
             "aime_fast",
-            daily_publish_hour=0,  # 任意小时都触发每日窗口检查
+            dry_run=True,
             gateway_checker=lambda: gw_called.append(1) or ["http://gw"],
         )
         self.assertEqual(res["rc"], 0)
-        self.assertEqual(res["status"], "noop")
-        self.assertEqual(gw_called, [])  # noop 不探活网关
-        self.assertTrue(res["published"])
-        self.assertEqual(len(backend.publish_calls), 1)
-        self.assertTrue(backend.publish_calls[0]["skip_bind"])
-        self.assertNotIn("item_index.jsonl", backend.publish_calls[0]["files"])
+        self.assertEqual(res["status"], "dry_run")
+        self.assertEqual(res["pending"], 1)
+        self.assertEqual(backend.claim_calls, [])
+        self.assertEqual(backend.bind_calls, [])
+        self.assertEqual(backend.fail_calls, [])
+        self.assertEqual(gw_called, [])
 
-    def test_incremental_l3_l4_bind_quarantine_and_new_leaf_publish(self):
+    def test_incremental_poison_pill_isolation_then_clean_second_round_and_requeue(self):
         rel = "a.zst"
-        doc = {
-            "turns": [
-                {
-                    "problem": [
-                        {"component": "finquery", "label": "超限", "definition": "行超限", "reason": "oom"},
-                        {"component": "finquery", "label": "未覆盖", "definition": "缺字段", "reason": "missing"},
-                        {"component": "unknown_brand_new_tool_888", "label": "未知", "definition": "d", "reason": "r"},
-                    ]
-                }
-            ]
-        }
-        t_later = datetime.datetime(2026, 11, 27, 8, 30, 0, tzinfo=datetime.timezone.utc)
-        rows = [
-            _sample_pg_row(101, trace_id="t101", session_id="s101", problem_index=0, component="finquery", attr_rel=rel, attr_offset=0, attr_len=50, req_dt=t_later),
-            _sample_pg_row(102, trace_id="t102", session_id="s102", problem_index=1, component="finquery", attr_rel=rel, attr_offset=0, attr_len=50),
-            _sample_pg_row(103, trace_id="t103", session_id="s103", problem_index=2, component="unknown_brand_new_tool_888", attr_rel=rel, attr_offset=0, attr_len=50),
+        doc = {"turns": [{"problem": [{"definition": "行超限"}, {"definition": "缺字段"}]}]}
+        t_later = datetime.datetime(2026, 11, 29, 8, 30, 0, tzinfo=datetime.timezone.utc)
+        pending = [
+            _sample_row(101, trace_id="t101", session_id="None", problem_index=0, component="finquery", req_dt=t_later, problem_detail={"definition": "行超限", "reason": "oom"}),
+            _sample_row(102, trace_id="t102", session_id="s102", problem_index=1, component="finquery", problem_detail={"definition": "缺字段", "reason": "missing"}),
+            _sample_row(103, trace_id="t103", session_id="s103", problem_index=2, component="watchlist-ops-unknown-999", problem_detail={"definition": "未知组件", "reason": "boom"}),
         ]
-        # 已有树不含 S3.M3.2.1，用来验证首次命中新叶自动触发发版
         bound_after = [
-            _sample_pg_row(101, trace_id="t101", session_id="s101", problem_index=0, component="finquery", cluster_code="S3.M3.2.1", attr_rel=rel, attr_offset=0, attr_len=50, req_dt=t_later),
-            _sample_pg_row(102, trace_id="t102", session_id="s102", problem_index=1, component="finquery", cluster_code="S3.M4.1", attr_rel=rel, attr_offset=0, attr_len=50),
+            _sample_row(101, trace_id="t101", session_id="t101", problem_index=0, component="finquery", cluster_code="S3.M3.2.1", attr_rel=rel, attr_offset=0, attr_len=50, req_dt=t_later),
+            _sample_row(102, trace_id="t102", session_id="s102", problem_index=1, component="finquery", cluster_code="S3.M4.1", attr_rel=rel, attr_offset=0, attr_len=50),
         ]
-        backend = FakePGBackend(
-            rows=rows,
+        today_tag = f"v{PG.pipeline_version()}_{PG.now_local().strftime('%Y%m%d')}"
+        backend = FakeDataCoreBackend(
+            data_root=self.data_root,
+            pending_rows=pending,
             blobs={(rel, 0, 50): doc},
             bound_rows=bound_after,
-            tree_info={
-                "tree_id": 2,
-                "version": PG.pipeline_version(),
-                "release_tag": f"v{PG.pipeline_version()}_{PG.now_local().strftime('%Y%m%d')}",
-                "generated_at": datetime.datetime.now(datetime.timezone.utc),
-                "node_codes": {"S3.M4.1"},
-            },
+            trees=[
+                {
+                    "tree_id": 2,
+                    "model": "aime_fast",
+                    "version": PG.pipeline_version(),
+                    "release_tag": today_tag,
+                    "total_items": 2,
+                    "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    "nodes": [{"code": "S3.M4.1"}],
+                }
+            ],
         )
 
         def fake_classify(work_dir, concurrency, repair_log):
@@ -299,7 +491,8 @@ class TestPGCluster(unittest.TestCase):
                 fh.write(json.dumps({"seq": 101, "path": "S3.M3.2.1", "edge": False}) + "\n")
             return 0
 
-        res = PG.run_incremental_model(
+        # 第一轮：103 被显式隔离为 unregistered，101/102 完成 L3+L4 并 bind + 触发 HTTP publish
+        res1 = PG.run_incremental_model(
             backend,
             "aime_fast",
             l4_leaves=["S3.M3.2"],
@@ -307,93 +500,164 @@ class TestPGCluster(unittest.TestCase):
             l4_runner=fake_l4,
             gateway_checker=lambda: ["http://gw"],
         )
-        # 存在未登记组件 -> rc=1 告警，但合法的 101/102 照常 L3+L4 并回填 PG！
-        self.assertEqual(res["rc"], 1)
-        self.assertEqual(res["status"], "partial_failed")
-        self.assertEqual(res["unregistered"], 1)
-        self.assertEqual(res["bound"], 2)
-        self.assertEqual(res["l4_upgraded"], 1)
+        self.assertEqual(res1["rc"], 1)
+        self.assertEqual(res1["unregistered"], 1)
+        self.assertEqual(res1["bound"], 2)
+        self.assertEqual(res1["l4_upgraded"], 1)
+        self.assertTrue(res1["published"])
+        self.assertEqual(backend.statuses[103], "unregistered")
+        self.assertEqual(backend.fail_calls[0]["items"][0]["status"], "unregistered")
+        self.assertEqual(backend.fail_calls[0]["items"][0]["problem_id"], 103)
+        self.assertEqual(len(backend.publish_calls), 1)
         self.assertTrue(os.path.exists(os.path.join(self.tmp, "logs", "unregistered_aime_fast.json")))
 
-        # 验证回填内容（101 升级为 L4，102 保留 L3 + edge=True，附带 tree_id + data_cutoff）
-        self.assertEqual(len(backend.bind_calls), 1)
-        bc = backend.bind_calls[0]
-        self.assertEqual(bc["tree_id"], 2)
-        self.assertEqual(bc["data_cutoff"], "2026-11-27T08:30:00+00:00")
-        by_pid = {b["problem_id"]: b for b in bc["bindings"]}
-        self.assertEqual(by_pid[101]["cluster_code"], "S3.M3.2.1")
-        self.assertFalse(by_pid[101]["is_edge"])
-        self.assertEqual(by_pid[102]["cluster_code"], "S3.M4.1")
-        self.assertTrue(by_pid[102]["is_edge"])
-        # 命中了 node_codes 之外的 S3.M3.2 / S3.M3.2.1 -> 自动触发 publish
-        self.assertTrue(res["published"])
-        self.assertEqual(len(backend.publish_calls), 1)
+        # 第二轮：毒丸 103 不再被 claim -> 干净 noop (rc=0)
+        res2 = PG.run_incremental_model(
+            backend,
+            "aime_fast",
+            gateway_checker=lambda: self.fail("noop 轮不应探活网关"),
+        )
+        self.assertEqual(res2["rc"], 0)
+        self.assertEqual(res2["status"], "noop")
+        self.assertEqual(res2["fetched"], 0)
 
-    def test_build_tree_from_pg_verifies_session_union_and_rebind_mode(self):
+        # requeue 后可重新被 claim
+        rq = backend.requeue_clusters(model="aime_fast", statuses=["unregistered"])
+        self.assertEqual(rq["requeued"], 1)
+        self.assertEqual(rq["problem_ids"], [103])
+        self.assertEqual(backend.statuses[103], "pending")
+        reclaimed = backend.claim_clusters("aime_fast", worker_id="w2", mode="l3", limit=10)
+        self.assertEqual([r["problem_id"] for r in reclaimed], [103])
+
+    def test_incremental_classify_partial_failure_distinguishes_nofit_and_transient(self):
+        pending = [
+            _sample_row(201, component="finquery", problem_detail={"definition": "d1", "reason": "r1"}),
+            _sample_row(202, component="finquery", problem_detail={"definition": "d2", "reason": "r2"}),
+        ]
+        backend = FakeDataCoreBackend(data_root=self.data_root, pending_rows=pending)
+
+        def fake_classify_fail(work_dir, concurrency, repair_log):
+            with open(os.path.join(work_dir, "unresolved_S3_c001.json"), "w", encoding="utf-8") as fh:
+                json.dump(
+                    [
+                        {"seq": 201, "repair": "none", "model_path": "S3.M9.9", "error": "no matching leaf"},
+                        {"seq": 202, "repair": "error", "error": "http 429 timeout"},
+                    ],
+                    fh,
+                    ensure_ascii=False,
+                )
+            return 1
+
+        res = PG.run_incremental_model(
+            backend,
+            "aime_fast",
+            classify_runner=fake_classify_fail,
+            gateway_checker=lambda: ["http://gw"],
+        )
+        self.assertEqual(res["rc"], 1)
+        self.assertEqual(res["failed"], 2)
+        items_by_pid = {it["problem_id"]: it for it in backend.fail_calls[0]["items"]}
+        self.assertEqual(items_by_pid[201]["max_attempts"], 1)  # 明确缺叶立即隔离
+        self.assertEqual(items_by_pid[202]["max_attempts"], 3)  # 瞬时异常允许重试
+        self.assertEqual(backend.statuses[201], "failed")
+        self.assertEqual(backend.statuses[202], "pending")
+
+    def test_incremental_gateway_blocked_and_no_bind_release_leases_to_pending(self):
+        pending = [_sample_row(301, component="finquery", problem_detail={"definition": "d", "reason": "r"})]
+        backend = FakeDataCoreBackend(data_root=self.data_root, pending_rows=pending)
+
+        # 网关阻塞 -> 租约退回 pending，返回 rc=3
+        res_blk = PG.run_incremental_model(
+            backend,
+            "aime_fast",
+            gateway_checker=lambda: [],
+        )
+        self.assertEqual(res_blk["rc"], 3)
+        self.assertEqual(backend.statuses[301], "pending")
+        self.assertEqual(backend.fail_calls[-1]["items"][0]["status"], "pending")
+
+        # --no-bind -> 分类后不回填、退回 pending 且不循环重领
+        def fake_classify_ok(work_dir, concurrency, repair_log):
+            with open(os.path.join(work_dir, "assign", "S3_c001.out.jsonl"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"seq": 301, "path": "S3.M4.1", "edge": False}) + "\n")
+            return 0
+
+        res_nb = PG.run_incremental_model(
+            backend,
+            "aime_fast",
+            claim_batch_size=1,
+            limit=5,
+            no_bind=True,
+            classify_runner=fake_classify_ok,
+            gateway_checker=lambda: ["http://gw"],
+        )
+        self.assertEqual(res_nb["rc"], 0)
+        self.assertEqual(res_nb["status"], "classified_no_bind")
+        self.assertEqual(res_nb["fetched"], 1)  # 不重复循环领取
+        self.assertEqual(backend.bind_calls, [])
+        self.assertEqual(backend.statuses[301], "pending")
+
+    def test_publish_model_writes_10_files_flips_symlink_and_calls_http_publish(self):
         rel = "a.zst"
         doc = {
-            "turns": [
-                {
-                    "problem": [
-                        {"definition": "def_l4_1"},
-                        {"definition": "def_l4_2"},
-                    ]
-                }
-            ],
+            "turns": [{"problem": [{"definition": "def_l4_1"}, {"definition": "def_l4_2"}]}],
             "session_problem": [{"definition": "def_sess"}],
         }
-        # 同一会话 s1 命中同一父叶 S3.M3.2 的两个 L4 子类 -> 父叶 sessions 必须去重为 1 而非 2！
         bound = [
-            _sample_pg_row(1, trace_id="t1", session_id="s1", scope="turn", problem_index=0, component="finquery", cluster_code="S3.M3.2.1", attr_rel=rel, attr_offset=0, attr_len=20),
-            _sample_pg_row(2, trace_id="t1", session_id="s1", scope="turn", problem_index=1, component="finquery", cluster_code="S3.M3.2.2", attr_rel=rel, attr_offset=0, attr_len=20),
-            _sample_pg_row(3, trace_id="t2", session_id="s2", scope="session", problem_index=0, component="finquery", cluster_code="S3.M4.1", is_edge=True, attr_rel=rel, attr_offset=0, attr_len=20),
+            _sample_row(1, trace_id="t1", session_id="s1", scope="turn", problem_index=0, component="finquery", cluster_code="S3.M3.2.1", attr_rel=rel, attr_offset=0, attr_len=20),
+            _sample_row(2, trace_id="t1", session_id="s1", scope="turn", problem_index=1, component="finquery", cluster_code="S3.M3.2.2", attr_rel=rel, attr_offset=0, attr_len=20),
+            _sample_row(3, trace_id="t2", session_id="s2", scope="session", problem_index=0, component="finquery", cluster_code="S3.M4.1", is_edge=True, attr_rel=rel, attr_offset=0, attr_len=20),
         ]
-        backend = FakePGBackend(blobs={(rel, 0, 20): doc}, bound_rows=bound)
-        res = PG.publish_model(backend, "aime_fast", release_tag="v4.7.0_20261127", rebind_all=True)
+        backend = FakeDataCoreBackend(data_root=self.data_root, blobs={(rel, 0, 20): doc}, bound_rows=bound)
+        res = PG.publish_model(backend, "aime_fast", release_tag="v4.8.0_20261129", rebind_all=True)
+
         self.assertEqual(res["agg"]["total_items"], 3)
         self.assertEqual(res["agg"]["total_sessions"], 2)
         self.assertEqual(res["agg"]["verify"], "err=0,mismatch=0")
+        self.assertEqual(res["rebound"], 3)
+        self.assertEqual(len(backend.publish_calls), 1)
         pub = backend.publish_calls[0]
-        self.assertFalse(pub["skip_bind"])
-        self.assertIn("item_index.jsonl", pub["files"])
-        for fn in (
-            "cluster_tree.json",
-            "cluster_tree.txt",
-            "cluster_brief.md",
-            "cluster_summary.md",
-            "cluster_matrix.png",
-            "leaves.tsv",
-            "syndrome.json",
-            "syndrome.md",
-            "verify.json",
-            "MANIFEST.json",
-        ):
-            self.assertIn(fn, pub["files"], f"missing deliverable {fn}")
+        self.assertEqual(pub["artifact_rel_dir"], "cluster_tree/aime_fast/v4.8.0_20261129")
 
-        tree = json.load(open(os.path.join(pub["cluster_dir"], "cluster_tree.json"), encoding="utf-8"))
+        # 校验本地落盘 10 件套 + current 软链原子指向新版本（不含 item_index.jsonl）
+        rel_dir = os.path.join(self.data_root, "cluster_tree", "aime_fast", "v4.8.0_20261129")
+        cur_link = os.path.join(self.data_root, "cluster_tree", "aime_fast", "current")
+        self.assertTrue(os.path.islink(cur_link))
+        self.assertEqual(os.readlink(cur_link), "v4.8.0_20261129")
+        files = sorted(os.listdir(rel_dir))
+        self.assertEqual(files, sorted(PG.DELIVERABLE_FILES))
+        self.assertNotIn("item_index.jsonl", files)
+
+        # 验证父叶 sessions 并集去重
         l3_m32 = next(
             l3
-            for l1 in tree["tree"]["children"]
+            for l1 in pub["tree_doc"]["tree"]["children"]
             for l2 in l1["children"]
             for l3 in l2["children"]
             if l3["id"] == "S3.M3.2"
         )
         self.assertEqual(l3_m32["count"], 2)
-        self.assertEqual(l3_m32["sessions"], 1)  # 并集去重！
+        self.assertEqual(l3_m32["sessions"], 1)
         self.assertEqual(l3_m32["samples"][0]["definition"], "def_l4_1")
+        # rebind_all 走 HTTP bind_clusters
+        self.assertEqual(len(backend.bind_calls), 1)
+        self.assertEqual(backend.bind_calls[0]["tree_id"], 99)
 
-        # 确认 item_index.jsonl 显式携带 scope 字段
-        idx_rows = [json.loads(l) for l in open(os.path.join(pub["cluster_dir"], "item_index.jsonl"), encoding="utf-8")]
-        scopes = {r["seq"]: r["scope"] for r in idx_rows}
-        self.assertEqual(scopes[3], "session")
-
-    def test_backfill_l4_binds_upgraded_codes(self):
-        rel = "b.zst"
-        doc = {"turns": [{"problem": [{"definition": "明细", "reason": "原因"}]}]}
-        backend = FakePGBackend(blobs={(rel, 0, 10): doc}, tree_info={"tree_id": 5, "node_codes": set()})
-        backend.l4_rows = [
-            _sample_pg_row(501, component="finquery", cluster_code="S3.M3.2", is_edge=True, attr_rel=rel, attr_offset=0, attr_len=10)
+    def test_backfill_l4_http_claim_bind_fail_and_dry_run(self):
+        l4_rows = [
+            _sample_row(501, component="finquery", cluster_code="S3.M3.2", is_edge=True, problem_detail={"definition": "d1", "reason": "r1"}),
+            _sample_row(502, component="finquery", cluster_code="S3.M3.2", is_edge=False, problem_detail={"definition": "d2", "reason": "r2"}),
         ]
+        backend = FakeDataCoreBackend(
+            data_root=self.data_root,
+            l4_rows=l4_rows,
+            trees=[{"tree_id": 5, "model": "aime_fast", "nodes": []}],
+        )
+        backend.query_clusters_rows = [{"model": "aime_fast", "l3_leaf": "S3.M3.2", "l4_subleaf": "", "problem_cnt": 2}]
+
+        dry = PG.run_backfill_l4_model(backend, "aime_fast", ["S3.M3.2"], dry_run=True)
+        self.assertEqual(dry["candidates"], 2)
+        self.assertEqual(backend.claim_calls, [])
 
         def fake_l4(work_dir, leaves_csv, concurrency, *, force=False):
             with open(os.path.join(work_dir, "assign", "zz_l4.out.jsonl"), "w", encoding="utf-8") as fh:
@@ -409,9 +673,43 @@ class TestPGCluster(unittest.TestCase):
         )
         self.assertEqual(res["rc"], 0)
         self.assertEqual(res["bound"], 1)
+        self.assertEqual(backend.claim_calls[0]["mode"], "l4")
         self.assertEqual(backend.bind_calls[0]["bindings"][0]["cluster_code"], "S3.M3.2.1")
-        # 保留原 L3 的 edge=True 标记
         self.assertTrue(backend.bind_calls[0]["bindings"][0]["is_edge"])
+        # 未下钻的 502 上报 clusters/fail
+        self.assertEqual(backend.fail_calls[0]["items"][0]["problem_id"], 502)
+
+    def test_dynamic_models_and_http_recall(self):
+        backend = FakeDataCoreBackend(data_root=self.data_root, models=["aime_v2_pro", "aime_nano"])
+        self.assertEqual(PG.resolve_models(backend, "auto", ""), ["aime_v2_pro", "aime_nano"])
+        self.assertEqual(PG.resolve_models(backend, "auto", "aime_nano"), ["aime_nano"])
+
+        backend.traces_items = [
+            {
+                "input_id": 77,
+                "biz_day": "2026-11-29",
+                "max_severity": "P0",
+                "problem_count": 1,
+                "clustered_problems": 1,
+                "trace_id": "tr_77",
+                "session_id": "s_77",
+                "question_text": "特斯拉毛利率",
+            }
+        ]
+        backend.details_by_input[77] = {
+            "attribution": {
+                "turns": [{"problem": [{"severity": "P0", "component": "finquery", "label": "取数错", "definition": "口径错", "reason": "证据"}]}]
+            }
+        }
+        buf = io.StringIO()
+        args = PG.build_parser().parse_args(["recall", "--model", "aime_v2_pro", "--node", "S3.M3.2", "--full"])
+        with mock.patch.object(PG, "_make_backend", return_value=backend), mock.patch("sys.stdout", buf):
+            rc = PG.cmd_recall(args)
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("matched_traces=1", out)
+        self.assertIn("特斯拉毛利率", out)
+        self.assertIn("口径错", out)
 
 
 if __name__ == "__main__":

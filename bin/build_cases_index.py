@@ -13,9 +13,10 @@ request_time/batch_id 非空更多者）。
 增量：结果旁边存一份 <out>/cases_<渠道>.state.json（文件 → size+mtime），下一轮只重扫变化的文件；
 输入没变时整步几秒钟，不再每轮重读几百 GB（2026-11-12 实测 eval_input 148G，全量扫一次 ~20 分钟）。
 
-用法：
-  python3 bin/build_cases_index.py --channel aime \
-      --root /mnt/aime_eval_ssd/1_aime/eval_input --out /mnt/aime_eval_ssd
+用法（仅问财文件模式；AIME 已切换至 PG 16 / Data Core）：
+  python3 bin/build_cases_index.py --channel wencai \
+      --root /mnt/fin_bench/code_and_clean_data/datasets/0_wencai/eval_input \
+      --out  /mnt/fin_bench/code_and_clean_data/datasets
   python3 bin/build_cases_index.py ... --full     # 忽略 state，强制全量重扫
 """
 import argparse, collections, glob, json, os, sys
@@ -67,6 +68,8 @@ def main():
     ap.add_argument('--out', required=True, help='cases_<渠道>.jsonl 输出目录')
     ap.add_argument('--full', action='store_true', help='忽略 state，强制全量重扫')
     a = ap.parse_args()
+    if a.channel == 'aime':
+        sys.exit('AIME 渠道已切换至 PG 16 + Data Core 原生模式，不再生成 cases_aime.jsonl')
 
     root = os.path.abspath(a.root)
     if not os.path.isdir(root):
