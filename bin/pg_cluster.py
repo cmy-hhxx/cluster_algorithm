@@ -222,6 +222,13 @@ def hydrate_problems_from_zst(rows: list[dict[str, Any]], pread_fn) -> dict[int,
     return out
 
 
+def resolve_data_core_token(api_token: str | None = None) -> str:
+    """统一读取 Data Core 裸密钥：显式参数 > DATA_CORE_API_TOKEN > DATA_CORE_TOKEN。"""
+    if api_token is not None:
+        return api_token.strip()
+    return (os.environ.get("DATA_CORE_API_TOKEN") or os.environ.get("DATA_CORE_TOKEN") or "").strip()
+
+
 def http_json(
     url: str,
     payload: dict[str, Any] | None = None,
@@ -234,11 +241,11 @@ def http_json(
     global _TOKEN_PREFIX_WARNED
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     headers = {"Accept": "application/json"}
-    token = (api_token if api_token is not None else os.environ.get("DATA_CORE_API_TOKEN", "")).strip()
+    token = resolve_data_core_token(api_token)
     if token:
         if not _TOKEN_PREFIX_WARNED and ":" in token and token.split(":", 1)[0].lower() in ("admin", "rw", "ro"):
             _TOKEN_PREFIX_WARNED = True
-            print("  WARN DATA_CORE_API_TOKEN 疑似带了角色前缀（如 admin:），请改为纯密钥", file=sys.stderr)
+            print("  WARN DATA_CORE_API_TOKEN / DATA_CORE_TOKEN 疑似带了角色前缀（如 admin:），请改为纯密钥", file=sys.stderr)
         headers["Authorization"] = f"Bearer {token}"
     data = None
     if payload is not None:

@@ -10,7 +10,7 @@
 | 机器 | 弗吉尼亚 `aime_rsi_data` |
 | 代码目录 | `/mnt/aime_eval_ssd/code/2_cluster_algorithm` |
 | Data Core 基地址 | `DATA_CORE_URL`（默认 `http://127.0.0.1:5003`，未配时自动读 `.runtime/pg_endpoint.json`） |
-| 鉴权 | `DATA_CORE_API_TOKEN`（纯密钥，**不要带 `admin:` 等前缀**，所有 HTTP 走 Bearer） |
+| 鉴权 | `DATA_CORE_API_TOKEN`（兼容 `DATA_CORE_TOKEN`，纯密钥**不要带 `admin:` 等前缀**，所有 HTTP 走 Bearer） |
 | 模型列表 | `CLUSTER_MODELS=auto`（由 `GET /monitor/summary` 动态发现，无硬编码） |
 | 并发 / 节奏 | 并发 **4**；守护每 **900 秒（15 分钟）**增量回填 + 每日 **CST 04:00** 自动发版 |
 

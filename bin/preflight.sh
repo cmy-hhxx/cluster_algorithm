@@ -79,10 +79,10 @@ sys.path.insert(0, os.path.abspath("bin"))
 import pg_cluster as PG
 
 base = PG.resolve_data_core_url(data_root=sys.argv[1])
-tok = os.environ.get("DATA_CORE_API_TOKEN", "").strip()
+tok = PG.resolve_data_core_token()
 tok_tag = "Bearer已配" if tok else "无Token(本机免鉴权)"
 if tok and any(tok.startswith(p) for p in ("admin:", "rw:", "ro:")):
-    print(f"FAIL_TOKEN: DATA_CORE_API_TOKEN 不应包含角色前缀（如 admin:）")
+    print(f"FAIL_TOKEN: DATA_CORE_API_TOKEN / DATA_CORE_TOKEN 不应包含角色前缀（如 admin:）")
     sys.exit(2)
 
 backend = PG.PGBackend(data_core_url=base, data_root=sys.argv[1])

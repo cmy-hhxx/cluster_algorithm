@@ -54,7 +54,7 @@ case "$CH" in
     DATA_ROOT=${VA_DATA_ROOT:-/mnt/aime_eval_ssd/1_aime}
     PG_CORE=${VA_PG_CORE:-/opt/pg_data_core}
     DATA_CORE_URL=${VA_DATA_CORE_URL:-http://127.0.0.1:5003}
-    DATA_CORE_API_TOKEN=${VA_DATA_CORE_API_TOKEN:-}
+    DATA_CORE_API_TOKEN=${VA_DATA_CORE_API_TOKEN:-${VA_DATA_CORE_TOKEN:-}}
     if [[ "$DATA_CORE_API_TOKEN" == admin:* || "$DATA_CORE_API_TOKEN" == rw:* || "$DATA_CORE_API_TOKEN" == ro:* ]]; then
       echo "ERROR VA_DATA_CORE_API_TOKEN 只能填纯密钥，禁止带 admin:/rw:/ro: 角色前缀" >&2
       exit 2

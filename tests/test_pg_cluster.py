@@ -391,18 +391,26 @@ class TestPGClusterHTTP(unittest.TestCase):
 
         PG._TOKEN_PREFIX_WARNED = False
         with (
-            mock.patch.dict(os.environ, {"DATA_CORE_API_TOKEN": "pure_secret_xyz"}, clear=False),
+            mock.patch.dict(os.environ, {"DATA_CORE_API_TOKEN": "pure_secret_xyz", "DATA_CORE_TOKEN": "fallback_tok"}, clear=False),
             mock.patch("urllib.request.build_opener", return_value=_FakeOpener()),
         ):
             res = PG.http_json("http://127.0.0.1:5003/api/v1/data-core/health")
         self.assertTrue(res["ok"])
         self.assertEqual(captured_reqs[0].get_header("Authorization"), "Bearer pure_secret_xyz")
 
+        # DATA_CORE_API_TOKEN 为空时回落读取 DATA_CORE_TOKEN
+        with (
+            mock.patch.dict(os.environ, {"DATA_CORE_API_TOKEN": "", "DATA_CORE_TOKEN": "alt_secret_456"}, clear=False),
+            mock.patch("urllib.request.build_opener", return_value=_FakeOpener()),
+        ):
+            PG.http_json("http://127.0.0.1:5003/api/v1/data-core/health")
+        self.assertEqual(captured_reqs[1].get_header("Authorization"), "Bearer alt_secret_456")
+
         # 误带 admin: 前缀时输出明确 stderr 告警
         PG._TOKEN_PREFIX_WARNED = False
         stderr_buf = io.StringIO()
         with (
-            mock.patch.dict(os.environ, {"DATA_CORE_API_TOKEN": "admin:bad_prefix"}, clear=False),
+            mock.patch.dict(os.environ, {"DATA_CORE_API_TOKEN": "admin:bad_prefix", "DATA_CORE_TOKEN": ""}, clear=False),
             mock.patch("urllib.request.build_opener", return_value=_FakeOpener()),
             mock.patch("sys.stderr", stderr_buf),
         ):

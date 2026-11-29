@@ -78,8 +78,9 @@ PG_CORE=${PG_DATA_CORE_PATH:-$PG_CORE}
 DATA_CORE_BASE=$(python3 -c "import sys; sys.path.insert(0, 'bin'); import pg_cluster as P; print(P.resolve_data_core_url())" 2>/dev/null || echo "${DATA_CORE_URL:-http://127.0.0.1:5003}")
 HEALTH_URL="${DATA_CORE_BASE%/}/api/v1/data-core/health"
 AUTH_ARGS=()
-if [[ -n "${DATA_CORE_API_TOKEN:-}" ]]; then
-  AUTH_ARGS=(-H "Authorization: Bearer ${DATA_CORE_API_TOKEN}")
+DC_TOKEN=${DATA_CORE_API_TOKEN:-${DATA_CORE_TOKEN:-}}
+if [[ -n "$DC_TOKEN" ]]; then
+  AUTH_ARGS=(-H "Authorization: Bearer ${DC_TOKEN}")
 fi
 H_CODE=$(curl -s -m 4 --noproxy '*' "${AUTH_ARGS[@]}" -o /dev/null -w '%{http_code}' "$HEALTH_URL" 2>/dev/null || echo 000)
 if [[ "$H_CODE" != "200" ]]; then

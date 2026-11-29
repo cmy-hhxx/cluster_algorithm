@@ -9,7 +9,7 @@ AIME 的生产聚类运行在**弗吉尼亚（`aime_rsi_data`）**，所有增�
 
 - **唯一状态真源是 PG `public.eval_problems`**（`cluster_status ∈ {pending, claimed, clustered, unregistered, failed}`，不再扫旧 `.jsonl`、不再维护本地 `run_merged` 基线、不再生成 `cases/badcase/goldencase_aime.jsonl`）。
 - **HTTP 租约增量 + 毒丸隔离**：tmux 守护每 **15 分钟（900s）**调 `POST /clusters/claim(mode="l3", include_payload=true)` 分批领取租约 → 跑 L3 + L4 → `POST /clusters/bind` 回填；未登记组件立即调 `POST /clusters/fail(status="unregistered")` 隔离，彻底消除 15 分钟死循环重扫；补登记后 `python3 bin/pg_cluster.py requeue` 一键重入队。
-- **跨机与鉴权就绪**：统一基地址 `DATA_CORE_URL`（未配时从 `/mnt/aime_eval_ssd/1_aime/.runtime/pg_endpoint.json` 解析 `host:5003`，最后回退 `http://127.0.0.1:5003`）；支持纯密钥 `DATA_CORE_API_TOKEN`（`Authorization: Bearer <SECRET>`，严禁带 `admin:` 等前缀），`.deploy/env.sh` 强制 `chmod 600`。
+- **跨机与鉴权就绪**：统一基地址 `DATA_CORE_URL`（未配时从 `/mnt/aime_eval_ssd/1_aime/.runtime/pg_endpoint.json` 解析 `host:5003`，最后回退 `http://127.0.0.1:5003`）；支持纯密钥 `DATA_CORE_API_TOKEN`（兼容 `DATA_CORE_TOKEN`，`Authorization: Bearer <SECRET>`，严禁带 `admin:` 等前缀），`.deploy/env.sh` 强制 `chmod 600`。
 - **按日/新叶整树发版**：每日 **CST 04:00** 窗口（及首次命中休眠叶时）用本地只读流式游标 `iter_bound_problems` 聚合 50 万+ 条有效问题生成 **10 件静态交付物**，原子切换 `cluster_tree/<model>/current -> v<ver>_<YYYYMMDD>`，最后调 `POST /clusters/publish` 写入 PG `cluster_trees`/`cluster_nodes`。
 - **模块边界**：`bench_module/` 已整体迁回 `eval_data_server/dynamic_bench/` 并从本仓删除；`bin/run_trees.sh` / `bin/discover_trees.py` 等文件模式流水线仅保留给问财通道（`channel_daemon.sh wencai`）。
 
