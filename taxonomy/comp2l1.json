@@ -32,5 +32,6 @@
  "pptx": "S8",
  "context-compaction-summary": "S10+S9",
  "stock-screener": "S8",
- "catalyst-calendar": "S10"
+ "catalyst-calendar": "S10",
+ "watchlist-ops": "S8"
 }

@@ -1174,5 +1174,11 @@
   "label": "行情图渲染服务",
   "role": "tool",
   "stage": "S11"
+ },
+ "watchlist-ops": {
+  "tool": "watchlist-ops",
+  "label": "自选股操作技能",
+  "role": "skill",
+  "stage": "S8"
  }
 }
