@@ -5,7 +5,7 @@ backend-path = ["."]
 
 [project]
 name = "cluster-pkg"
-version = "4.8.1"
+version = "4.8.2"
 description = "Zero-dependency portable attribution clustering service (OpenAI Responses/Chat API + adaptive taxonomy)"
 readme = "README.md"
 requires-python = ">=3.9"

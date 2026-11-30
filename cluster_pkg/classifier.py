@@ -13,9 +13,12 @@ from .tax_store import TaxonomyStore
 
 
 class InvalidClassificationError(RuntimeError):
-    def __init__(self, msg, unresolved=None):
+    def __init__(self, msg, unresolved=None, items=None, last_rows=None, repair_info=None):
         super().__init__(msg)
         self.unresolved = unresolved or []
+        self.items = items or []
+        self.last_rows = last_rows or []
+        self.repair_info = repair_info or {}
 
 
 def build_assign_prompt(l1: str, items, rules: str, inv_md: str) -> str:
@@ -45,7 +48,7 @@ def _why_rejected(path: str, mechs):
     return f"{mech} 在本环节只有清单里那几个序号"
 
 
-def build_repair_prompt(l1: str, items, rejected: dict, rules: str, tax: TaxonomyStore) -> str:
+def build_repair_prompt(l1: str, items, rejected: dict, rules: str, tax: TaxonomyStore, allow_nofit: bool = False) -> str:
     menu, mechs = tax.l1_menu(l1)
     missing = [f"M{i}" for i in range(1, 8) if f"M{i}" not in mechs]
     counts = collections.Counter(rejected.values())
@@ -57,6 +60,18 @@ def build_repair_prompt(l1: str, items, rejected: dict, rules: str, tax: Taxonom
         json.dumps({k: it.get(k, "") for k in ("seq", "component", "label", "definition", "reason")}, ensure_ascii=False)
         for it in items
     )
+    if allow_nofit:
+        path_schema = "<上面的 id 或 NONE>"
+        none_rule = (
+            '- 只有当你确信上表**所有**叶子都会把它归到错误的机制/类别时，才写 `"path": "NONE"` —— '
+            "NONE 代表现有分类法缺少这一失效模式，系统将据此自适应建立新叶；若有匹配的既有叶请直接选既有叶。"
+        )
+    else:
+        path_schema = "<上面的 id>"
+        none_rule = (
+            '- 只有当你确信上表**所有**叶子都会把它归到错误的机制/类别时，才写 `"path": "NONE"` —— '
+            "NONE 不是新类别、不会写进树里，它只是「分类法缺这一叶」的信号，我们会据此补叶；能选最接近的就不要写 NONE。"
+        )
     return f"""你是归类员，正在复核一批上一轮判定被退回的条目（共 {len(items)} 条）。
 
 {rules}
@@ -77,10 +92,10 @@ def build_repair_prompt(l1: str, items, rejected: dict, rules: str, tax: Taxonom
 {body}
 
 ## 输出要求
-只输出恰好 {len(items)} 行 JSONL，每行一个对象：{{"seq": <原样带回>, "path": "<上面的 id 或 NONE>", "uncertain": <true|false>}}。
+只输出恰好 {len(items)} 行 JSONL，每行一个对象：{{"seq": <原样带回>, "path": "{path_schema}", "uncertain": <true|false>}}。
 - path 必须逐字来自上表，不要自造、不要简写、不要编序号。
 - 这批本来就是边界条目，选中后标 `uncertain=true`。
-- 只有当你确信上表**所有**叶子都会把它归到错误的机制/类别时，才写 `"path": "NONE"` —— NONE 代表现有分类法缺少这一失效模式，系统将据此自适应建立新叶；若有匹配的既有叶请直接选既有叶。
+{none_rule}
 - 不要解释、不要代码块、不要额外字段。"""
 
 
@@ -111,38 +126,73 @@ def is_valid_batch(rows, items, l1: str, valid) -> bool:
 
 
 class BatchClassifier:
-    def __init__(self, client: ResponsesClient, tax: TaxonomyStore, params, allow_nofit: bool, logger):
+    def __init__(
+        self,
+        client: ResponsesClient,
+        tax: TaxonomyStore,
+        params,
+        allow_nofit: bool,
+        logger,
+        unresolved_dir: str = "",
+    ):
         self.client = client
         self.tax = tax
         self.params = params
         self.allow_nofit = allow_nofit
         self.log = logger
+        self.unresolved_dir = unresolved_dir
         self._lock = threading.Lock()
         self.stats = collections.Counter()
 
+    def _write_unresolved(self, chunk_id: str, err: InvalidClassificationError) -> str:
+        if not self.unresolved_dir:
+            return ""
+        os.makedirs(self.unresolved_dir, exist_ok=True)
+        got = {str(r.get("seq")): str(r.get("path", "")) for r in err.last_rows}
+        recs = [
+            {
+                "chunk": chunk_id,
+                "seq": it["seq"],
+                "component": it.get("component", ""),
+                "label": it.get("label", ""),
+                "model_path": err.repair_info.get(str(it["seq"]), {}).get(
+                    "rejected", got.get(str(it["seq"]), "")
+                ),
+                "repair": err.repair_info.get(str(it["seq"]), {}).get("outcome", "not-tried"),
+                "error": str(err),
+            }
+            for it in err.items
+        ]
+        dst = os.path.join(self.unresolved_dir, f"unresolved_{chunk_id}.json")
+        with open(dst, "w", encoding="utf-8") as fh:
+            json.dump(recs, fh, ensure_ascii=False, indent=1)
+        self.log(f"  {chunk_id}: 非法叶子 -> {dst}（{len(recs)} 行，需补叶/补判据）")
+        return dst
+
     def _repair_once(self, l1: str, chunk_id: str, items, last_rows, rules: str, valid):
-        """返回 (resolved_rows, nofit_records, ok_all_accounted)。"""
-        by_seq = {r.get("seq"): str(r.get("path", "")) for r in last_rows if "seq" in r}
+        """返回 (resolved_rows, nofit_records, ok_all_accounted, repair_info)。"""
+        row_by_seq = {r.get("seq"): r for r in last_rows if "seq" in r}
+        by_seq = {seq: str(r.get("path", "")) for seq, r in row_by_seq.items()}
         bad_items = [it for it in items if by_seq.get(it["seq"], "") not in valid]
         if not bad_items:
-            return None, [], False
+            return None, [], False, {}
         rejected = {it["seq"]: by_seq.get(it["seq"], "") for it in bad_items}
-        prompt = build_repair_prompt(l1, bad_items, rejected, rules, self.tax)
+        prompt = build_repair_prompt(l1, bad_items, rejected, rules, self.tax, allow_nofit=self.allow_nofit)
         try:
             rows = parse_jsonl_rows(self.client.complete_text(prompt))
             with self._lock:
                 self.stats["normalized"] += normalize_rows(rows, valid)
         except Exception as e:
             self.log(f"  {chunk_id}: 重问调用失败 ({e})")
-            return None, [], False
+            return None, [], False, {}
 
         want = {it["seq"] for it in bad_items}
         got = [r.get("seq") for r in rows]
         if len(rows) != len(bad_items) or set(got) != want or len(set(got)) != len(got):
-            return None, [], False
+            return None, [], False, {}
 
         item_by_seq = {it["seq"]: it for it in bad_items}
-        fixed, nofit = [], []
+        fixed, nofit, repair_info = [], [], {}
         for r in rows:
             seq = r["seq"]
             p = str(r.get("path", "")).strip().strip("`").strip()
@@ -152,29 +202,36 @@ class BatchClassifier:
                     "rejected_path": rejected.get(seq, ""),
                     "reason": "repair_none",
                 })
+                repair_info[str(seq)] = {"rejected": rejected.get(seq, ""), "outcome": "none"}
             elif p in valid:
                 r["path"] = p
                 r["uncertain"] = True
                 fixed.append(r)
+                repair_info[str(seq)] = {"rejected": rejected.get(seq, ""), "outcome": "repaired", "chosen": p}
             elif self.allow_nofit:
                 nofit.append({
                     "item": item_by_seq[seq],
                     "rejected_path": p or rejected.get(seq, ""),
                     "reason": "repair_unmapped_path",
                 })
+                repair_info[str(seq)] = {"rejected": p or rejected.get(seq, ""), "outcome": "invalid"}
             else:
-                return None, [], False
+                return None, [], False, {}
 
         with self._lock:
             self.stats["repaired"] += len(fixed)
             self.stats["nofit"] += len(nofit)
 
         keep = [
-            {"seq": it["seq"], "path": by_seq[it["seq"]], "uncertain": False}
+            {
+                "seq": it["seq"],
+                "path": by_seq[it["seq"]],
+                "uncertain": bool(row_by_seq[it["seq"]].get("uncertain", row_by_seq[it["seq"]].get("edge", False))),
+            }
             for it in items
             if it["seq"] not in want and by_seq.get(it["seq"]) in valid
         ]
-        return keep + fixed, nofit, True
+        return keep + fixed, nofit, True, repair_info
 
     def _classify_slice(self, l1: str, chunk_id: str, items, rules: str, inv_md: str, valid, depth: int = 0):
         """返回 (assigned_rows, nofit_records)。"""
@@ -197,12 +254,15 @@ class BatchClassifier:
                 time.sleep(1 + attempt * 2)
 
         if had_invalid and self.params.path_repair:
-            resolved, nofit, ok = self._repair_once(l1, chunk_id, items, last_rows, rules, valid)
+            resolved, nofit, ok, repair_info = self._repair_once(l1, chunk_id, items, last_rows, rules, valid)
             if ok:
                 if nofit and not self.allow_nofit:
                     raise InvalidClassificationError(
                         f"{chunk_id}: 存在 {len(nofit)} 条无匹配叶子条目（adaptive.auto_leaf 未开启）",
                         unresolved=nofit,
+                        items=items,
+                        last_rows=last_rows,
+                        repair_info=repair_info,
                     )
                 return resolved, nofit
 
@@ -215,19 +275,30 @@ class BatchClassifier:
 
         # 若开启自适应建叶且只有部分行是越界路径（模型坚持索要新叶），保留合法行并把越界行转入建叶池
         if had_invalid and self.allow_nofit and last_rows:
-            by_seq = {r.get("seq"): str(r.get("path", "")) for r in last_rows if "seq" in r}
+            row_by_seq = {r.get("seq"): r for r in last_rows if "seq" in r}
             keep, nofit = [], []
             for it in items:
-                p = by_seq.get(it["seq"], "")
+                r_prev = row_by_seq.get(it["seq"]) or {}
+                p = str(r_prev.get("path", ""))
                 if p in valid:
-                    keep.append({"seq": it["seq"], "path": p, "uncertain": False})
+                    keep.append({
+                        "seq": it["seq"],
+                        "path": p,
+                        "uncertain": bool(r_prev.get("uncertain", r_prev.get("edge", False))),
+                    })
                 else:
                     nofit.append({"item": it, "rejected_path": p, "reason": "persistent_invalid_path"})
             with self._lock:
                 self.stats["nofit"] += len(nofit)
             return keep, nofit
 
-        raise InvalidClassificationError(f"{chunk_id}: 归类失败 ({last_err})")
+        if had_invalid:
+            raise InvalidClassificationError(
+                f"{chunk_id}: 归类失败 ({last_err})",
+                items=items,
+                last_rows=last_rows,
+            )
+        raise RuntimeError(f"{chunk_id}: 归类失败 ({last_err})")
 
     def classify_all(self, todo_items, chunk_size: int):
         """按 L1 分片并发归类，返回 (assignments_dict[seq -> (path, edge)], nofit_by_l1[l1 -> list])。"""
@@ -257,7 +328,11 @@ class BatchClassifier:
             t0 = time.time()
             passes, all_nofit = [], []
             for p_idx in range(self.params.consensus):
-                rows, nf = self._classify_slice(l1, cid, part, rules, inv_md, valid)
+                try:
+                    rows, nf = self._classify_slice(l1, cid, part, rules, inv_md, valid)
+                except InvalidClassificationError as exc:
+                    self._write_unresolved(cid, exc)
+                    raise
                 passes.append(rows)
                 if p_idx == 0:
                     all_nofit = nf

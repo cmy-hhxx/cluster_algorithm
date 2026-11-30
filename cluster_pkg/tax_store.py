@@ -65,7 +65,13 @@ class TaxonomyStore:
         self.reload()
 
     @classmethod
-    def initialize(cls, target_tax_dir: str, custom_tax_dir: str = "", existing_tree_dir: str = "") -> "TaxonomyStore":
+    def initialize(
+        cls,
+        target_tax_dir: str,
+        custom_tax_dir: str = "",
+        existing_tree_dir: str = "",
+        sync_builtin: bool = False,
+    ) -> "TaxonomyStore":
         dst = os.path.abspath(target_tax_dir)
         os.makedirs(dst, exist_ok=True)
 
@@ -99,7 +105,98 @@ class TaxonomyStore:
             tree_json = os.path.join(existing_tree_dir, "cluster_tree.json")
             if os.path.isfile(tree_json):
                 store.reconcile_from_tree_json(tree_json)
+        if sync_builtin and os.path.abspath(src) != os.path.abspath(BUILTIN_TAX_DIR):
+            store.merge_builtin_additions()
         return store
+
+    def merge_builtin_additions(self) -> dict:
+        """从模块内置分类法安全增量合入新增官方组件/模式规则/叶子/L4 子类，不覆盖本地已有节点。"""
+        b_inv = jload(os.path.join(BUILTIN_TAX_DIR, "inventory.json"), {"l1": {}, "l2": {}, "nodes": []})
+        b_tags = jload(os.path.join(BUILTIN_TAX_DIR, "tags.json"), {})
+        b_leaf_tags = jload(os.path.join(BUILTIN_TAX_DIR, "leaf_tags.json"), {})
+        b_disc = jload(os.path.join(BUILTIN_TAX_DIR, "discriminators.json"), {})
+        b_comps = jload(os.path.join(BUILTIN_TAX_DIR, "components.json"), {})
+        b_pats = jload(os.path.join(BUILTIN_TAX_DIR, "component_patterns.json"), {"rules": []})
+        b_l4 = jload(os.path.join(BUILTIN_TAX_DIR, "l4_nodes.json"), {})
+
+        added = {"components": [], "patterns": [], "leaves": [], "l4_nodes": []}
+        touched_l1 = set()
+        tags_changed = False
+
+        for k, v in (b_tags or {}).items():
+            if k not in self.tags:
+                self.tags[k] = copy.deepcopy(v)
+                tags_changed = True
+        for k, v in (b_inv.get("l1") or {}).items():
+            if k not in self.inv.setdefault("l1", {}):
+                self.inv["l1"][k] = copy.deepcopy(v)
+        for k, v in (b_inv.get("l2") or {}).items():
+            if k not in self.inv.setdefault("l2", {}):
+                self.inv["l2"][k] = copy.deepcopy(v)
+
+        for raw, ent in (b_comps or {}).items():
+            if raw not in self.components and isinstance(ent, dict):
+                self.components[raw] = copy.deepcopy(ent)
+                st = ent.get("stage", "")
+                tool = ent.get("tool", raw)
+                if st and st in self.inv.get("l1", {}) and st != "S0":
+                    self._ensure_tool_stage(tool, st)
+                added["components"].append(raw)
+
+        cur_pat_doc = jload(os.path.join(self.tax_dir, "component_patterns.json"), {"rules": []}) or {"rules": []}
+        cur_rules = list(cur_pat_doc.get("rules") or [])
+        cur_rule_ids = {r.get("id") for r in cur_rules if isinstance(r, dict)}
+        for rule in (b_pats.get("rules") or []):
+            rid = rule.get("id") if isinstance(rule, dict) else None
+            if rid and rid not in cur_rule_ids:
+                cur_rules.append(copy.deepcopy(rule))
+                cur_rule_ids.add(rid)
+                added["patterns"].append(rid)
+        if added["patterns"]:
+            cur_pat_doc["rules"] = cur_rules
+            jdump(cur_pat_doc, os.path.join(self.tax_dir, "component_patterns.json"))
+            self.patterns = [(r["id"], re.compile(r["match"]), r) for r in cur_rules]
+
+        known_ids = {n["id"] for n in self.inv["nodes"]}
+        existing_names = {n["name"].strip() for n in self.inv["nodes"]}
+        newly_added_nodes = []
+        for bn in (b_inv.get("nodes") or []):
+            nid = bn.get("id", "")
+            nm = (bn.get("name") or "").strip()
+            if not nid or nid in known_ids or nm in existing_names:
+                continue
+            node_copy = copy.deepcopy(bn)
+            for c in node_copy.get("components") or []:
+                self._ensure_tool_stage(c, node_copy["l1"])
+            self.inv["nodes"].append(node_copy)
+            tgs = [t for t in (b_leaf_tags.get(nid) or []) if t in self.tags]
+            self.leaf_tags[nid] = tgs or ["失败"]
+            self.matrix_na.setdefault("cells", {}).pop(f"{node_copy['l1']}.{node_copy['l2']}", None)
+            known_ids.add(nid)
+            existing_names.add(nm)
+            touched_l1.add(node_copy["l1"])
+            newly_added_nodes.append(nid)
+            added["leaves"].append(nid)
+
+        for nid in newly_added_nodes:
+            d = b_disc.get(nid)
+            if isinstance(d, dict):
+                d_copy = copy.deepcopy(d)
+                if d_copy.get("near") and d_copy["near"] not in known_ids:
+                    d_copy["near"] = ""
+                self.disc[nid] = d_copy
+
+        for k, v in (b_l4 or {}).items():
+            if k not in self.l4_nodes:
+                self.l4_nodes[k] = copy.deepcopy(v)
+                added["l4_nodes"].append(k)
+
+        if tags_changed:
+            jdump(self.tags, os.path.join(self.tax_dir, "tags.json"))
+        if any(added.values()):
+            self.save_all(touched_l1=touched_l1 if touched_l1 else None)
+        self.last_builtin_sync = added
+        return added
 
     def reload(self):
         self.inv = jload(os.path.join(self.tax_dir, "inventory.json"), {"l1": {}, "l2": {}, "nodes": []})

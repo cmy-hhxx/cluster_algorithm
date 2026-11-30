@@ -16,7 +16,7 @@ from .llm_client import ResponsesClient
 from .reporter import aggregate_and_deliver
 from .tax_store import TaxonomyStore
 
-__version__ = "4.8.1"
+__version__ = "4.8.2"
 
 
 def _atomic_publish_staging(staging_dir: str, stage_tax_dir: str, out_dir: str):
@@ -86,7 +86,17 @@ class ClusterEngine:
                 target_tax_dir=stage_tax_dir,
                 custom_tax_dir=self.cfg.taxonomy_dir,
                 existing_tree_dir=self.cfg.tree_dir,
+                sync_builtin=self.cfg.sync_builtin_taxonomy,
             )
+            builtin_synced = getattr(tax, "last_builtin_sync", None) or {}
+            synced_any = any(builtin_synced.values())
+            if synced_any:
+                self.log(
+                    f"已从内置分类法增量合入：组件 +{len(builtin_synced.get('components', []))} "
+                    f"规则 +{len(builtin_synced.get('patterns', []))} "
+                    f"叶子 +{len(builtin_synced.get('leaves', []))} "
+                    f"L4 +{len(builtin_synced.get('l4_nodes', []))}"
+                )
             lint_errs, _ = tax.lint()
             if lint_errs:
                 raise RuntimeError(f"初始分类法未通过 lint 自检: {lint_errs[:3]}")
@@ -188,6 +198,7 @@ class ClusterEngine:
 
                 if (
                     not todo_items
+                    and not synced_any
                     and not has_pending_l4(assignments, tax, self.cfg.l4)
                     and os.path.abspath(self.cfg.tree_dir) == out_dir
                     and os.path.isfile(os.path.join(out_dir, "verify.json"))
@@ -228,7 +239,15 @@ class ClusterEngine:
             # 6) 批量并发归类
             chunk_size = self.cfg.cluster.chunk_size or (60 if effective_mode == "incremental" else 200)
             allow_nofit = self.cfg.adaptive.enabled and self.cfg.adaptive.auto_leaf
-            classifier = BatchClassifier(client, tax, self.cfg.cluster, allow_nofit=allow_nofit, logger=self.log)
+            unresolved_dir = self.cfg.work_dir or out_dir
+            classifier = BatchClassifier(
+                client,
+                tax,
+                self.cfg.cluster,
+                allow_nofit=allow_nofit,
+                logger=self.log,
+                unresolved_dir=unresolved_dir,
+            )
             newly_assigned, nofit_by_l1 = classifier.classify_all(todo_items, chunk_size=chunk_size)
             assignments.update(newly_assigned)
 

@@ -35,6 +35,8 @@ cases: ""
 
 # 可选：自定义初始分类法目录（默认留空，优先使用 tree_dir/taxonomy，首次自动从模块内置分类法拷贝）
 taxonomy_dir: ""
+# 可选：升级 cluster_pkg 后若沿用旧 tree_dir，置 true 可安全增量合入新版内置官方组件/叶子/L4（不覆盖本地自定义节点）
+sync_builtin_taxonomy: false
 
 # 运行模式：auto（默认：有基线树走增量，无基线树走全量）| incremental | full | rebuild
 mode: "auto"
@@ -48,12 +50,12 @@ cluster:
   path_repair: true              # 越界 path 先附带本环节合法叶清单重问一次
 
 adaptive:
-  enabled: true                  # 总开关：遇到新组件或新失效模式时自适应扩充
+  enabled: true                  # 总开关
   auto_component: true           # 未登记 component 自动路由到 S1–S12 并落盘
-  auto_leaf: true                # 重问仍判 NONE 的新现象，自动归纳新 L3 叶子并通过 lint 门禁后入库
-  min_leaf_items: 1              # 触发自适应建叶的最小未归类条数
+  auto_leaf: false               # 默认关闭：严格守住官方 182 叶并在缺叶时写 unresolved_<chunk>.json；仅全新外部业务需要自动造新叶时显式置 true
+  min_leaf_items: 1              # 开启 auto_leaf 后触发自适应建叶的最小未归类条数
 
 l4:
   enabled: true                  # 对高影响父叶自动执行 L4 第四层子类下钻
-  leaves: "auto"                 # "auto" = l4_nodes.json 已登记父叶全部启用；"" = 关闭
+  leaves: "auto"                 # "auto" = 主仓线上 12 个已验证父叶（42 子类）；"all" = l4_nodes.json 全量；"" = 关闭；或逗号分隔叶 id
   min_items: 1

@@ -7,6 +7,22 @@ from .cfg import L4Config
 from .llm_client import ResponsesClient, parse_jsonl_rows
 from .tax_store import TaxonomyStore, load_prompt_file
 
+# 与主仓线上（bin/pg_cluster.py / bin/run_trees.sh）严格对齐的 12 个已验证 L4 父叶（42 子类）
+DEFAULT_L4_LEAVES = (
+    "S9.M6.4",
+    "S3.M3.2",
+    "S9.M7.4",
+    "S9.M6.1",
+    "S9.M5.1",
+    "S9.M5.4",
+    "S9.M5.2",
+    "S9.M5.3",
+    "S9.M6.2",
+    "S9.M6.3",
+    "S9.M2.1",
+    "S9.M2.2",
+)
+
 
 def _subs_table(leaf: str, l4_nodes: dict):
     subs = sorted(
@@ -35,7 +51,7 @@ def _build_l4_prompt(leaf: str, subs_table: str, rows) -> str:
     return (
         f"{head}\n\n## 本次子类清单（只能从这里选 {leaf}.N）\n\n"
         f"| 类别 | 名称 | 定义 | include | exclude |\n|---|---|---|---|---|\n{subs_table}\n\n"
-        f"## 待归类条目（{len(rows)} 条）\n\n{body}\n\n"
+        f"## 待归类条目（{len(rows)} 条）\n\n```jsonl\n{body}\n```\n\n"
         f'只输出恰好 {len(rows)} 行 JSONL，每行 {{"seq": <int>, "path": "{leaf}.N", "edge": <true|false>}}。'
     )
 
@@ -46,7 +62,11 @@ def _select_l4_jobs(items_by_seq: dict, assignments: dict, tax: TaxonomyStore, c
         return []
 
     parent_leaves_in_tax = sorted({k.rsplit(".", 1)[0] for k in tax.l4_nodes if k.count(".") == 3})
-    if cfg.leaves == "auto":
+    parent_set = set(parent_leaves_in_tax)
+    mode_val = cfg.leaves.strip().lower()
+    if mode_val == "auto":
+        target_leaves = [lf for lf in DEFAULT_L4_LEAVES if lf in parent_set]
+    elif mode_val == "all":
         target_leaves = parent_leaves_in_tax
     else:
         target_leaves = [x.strip() for x in cfg.leaves.split(",") if x.strip()]

@@ -147,8 +147,12 @@ def load_cases(cases_path: str):
     return cases
 
 
+def _item_key(tid: str, scope: str, pi: int):
+    return (tid, "session", str(pi)) if scope == "session" else (tid, str(pi))
+
+
 def load_baseline_from_tree(tree_dir: str):
-    """从既有聚类树目录读取历史已归类条目（key = (trace_id, str(problem_index))）。"""
+    """从既有聚类树目录读取历史已归类条目（turn: (trace_id, problem_index)；session: (trace_id, "session", problem_index)）。"""
     if not tree_dir or not os.path.isdir(tree_dir):
         return {}
     idx_path = os.path.join(tree_dir, "item_index.jsonl")
@@ -167,10 +171,11 @@ def load_baseline_from_tree(tree_dir: str):
         if not tid or not path:
             continue
         pi = int(r.get("problem_index") or 0)
+        scope = clean(r.get("scope")) or "turn"
         sid = usable_sid(r.get("session_id")) or tid
         rtime = clean(r.get("request_time") or r.get("date") or r.get("batch_id"))
         dt = clean(r.get("date") or r.get("batch_id") or (rtime[:10] if rtime else ""))
-        baseline[(tid, str(pi))] = {
+        baseline[_item_key(tid, scope, pi)] = {
             "date": dt,
             "batch_id": clean(r.get("batch_id") or dt),
             "model": clean(r.get("model")),
@@ -184,7 +189,8 @@ def load_baseline_from_tree(tree_dir: str):
             "request_time_iso": iso_time(rtime),
             "bad_case_id": clean(r.get("bad_case_id")),
             "channel": clean(r.get("channel") or "default"),
-            "turn_index": int(r.get("turn_index") or 0),
+            "scope": scope,
+            "turn_index": int(r.get("turn_index") if r.get("turn_index") is not None else (-1 if scope == "session" else 0)),
             "problem_index": pi,
             "problem_id": clean(r.get("problem_id")),
             "severity": clean(r.get("severity")),
@@ -201,18 +207,30 @@ def load_baseline_from_tree(tree_dir: str):
 
 
 def _iter_problem_entries(rec: dict, rel: str, ln: int):
-    """兼容嵌套 turns[].problem[] 与单行扁平问题记录。"""
-    if isinstance(rec.get("turns"), list):
+    """兼容嵌套 turns[].problem[]、session_problem[] 以及单行扁平问题记录。"""
+    has_turns = isinstance(rec.get("turns"), list)
+    sess_probs = as_list(rec.get("session_problem"))
+    if has_turns or sess_probs:
         smeta = rec.get("session_meta") or {}
         src_rel = clean((rec.get("_source") or {}).get("original_file")) or rel
+        first_tid = ""
         for ti, turn in enumerate(rec.get("turns") or []):
             tmeta = (turn or {}).get("meta") or {}
             tid = clean(tmeta.get("trace_id") or smeta.get("trace_id") or rec.get("trace_id"))
             if not tid:
                 tid = hashlib.sha256(f"{rel}:{ln}:{ti}".encode("utf-8")).hexdigest()[:16]
+            if not first_tid:
+                first_tid = tid
             for pi, p in enumerate(as_list((turn or {}).get("problem"))):
                 if isinstance(p, dict):
-                    yield ti, pi, tid, smeta, tmeta, src_rel, p
+                    yield "turn", ti, pi, tid, smeta, tmeta, src_rel, p
+        if sess_probs:
+            stid = clean(smeta.get("trace_id") or rec.get("trace_id") or first_tid)
+            if not stid:
+                stid = hashlib.sha256(f"{rel}:{ln}:session".encode("utf-8")).hexdigest()[:16]
+            for pi, p in enumerate(sess_probs):
+                if isinstance(p, dict):
+                    yield "session", -1, pi, stid, smeta, smeta, src_rel, p
         return
 
     # 扁平格式：一行即一条归因问题
@@ -220,15 +238,17 @@ def _iter_problem_entries(rec: dict, rel: str, ln: int):
         tid = clean(rec.get("trace_id") or rec.get("case_id"))
         if not tid:
             tid = hashlib.sha256(f"{rel}:{ln}".encode("utf-8")).hexdigest()[:16]
+        scope = clean(rec.get("scope")) or "turn"
         pi = int(rec.get("problem_index", 0) or 0)
-        ti = int(rec.get("turn_index", 0) or 0)
+        ti_raw = rec.get("turn_index")
+        ti = int(ti_raw) if ti_raw is not None else (-1 if scope == "session" else 0)
         smeta = {
             "session_id": rec.get("session_id"),
             "question": rec.get("question"),
             "request_time": rec.get("request_time") or rec.get("date"),
             "user_id": rec.get("user_id"),
         }
-        yield ti, pi, tid, smeta, rec, rel, rec
+        yield scope, ti, pi, tid, smeta, rec, rel, rec
 
 
 def scan_raw_items(input_path: str, cases_path: str, channel: str, tax: TaxonomyStore, records=None):
@@ -250,8 +270,8 @@ def scan_raw_items(input_path: str, cases_path: str, channel: str, tax: Taxonomy
     def _consume_record(rec, rel: str, model_dir: str, ch: str, ln: int):
         if not isinstance(rec, dict):
             return
-        for ti, pi, tid, smeta, tmeta, src_rel, p in _iter_problem_entries(rec, rel, ln):
-            key = (tid, str(pi))
+        for scope, ti, pi, tid, smeta, tmeta, src_rel, p in _iter_problem_entries(rec, rel, ln):
+            key = _item_key(tid, scope, pi)
             if key in seen:
                 stats["dup_items"] += 1
                 continue
@@ -293,6 +313,7 @@ def scan_raw_items(input_path: str, cases_path: str, channel: str, tax: Taxonomy
                 "request_time_iso": iso_time(rtime),
                 "bad_case_id": bid,
                 "channel": ch,
+                "scope": scope,
                 "turn_index": ti,
                 "problem_index": pi,
                 "problem_id": clean(p.get("problem_id")),

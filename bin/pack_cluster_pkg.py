@@ -75,8 +75,26 @@ def sync_assets() -> None:
             os.unlink(fp)
 
 
+def _extract_prod_l4_leaves() -> dict:
+    """从主仓 bin/pg_cluster.py 与 bin/run_trees.sh 提取线上已验证 L4 父叶集合。"""
+    out = {}
+    pg_path = os.path.join(ROOT, "bin", "pg_cluster.py")
+    if os.path.isfile(pg_path):
+        txt = open(pg_path, encoding="utf-8").read()
+        m = re.search(r'"CLUSTER_L4_LEAVES",\s*"([^"]+)"', txt)
+        if m:
+            out["bin/pg_cluster.py"] = [x.strip() for x in m.group(1).split(",") if x.strip()]
+    sh_path = os.path.join(ROOT, "bin", "run_trees.sh")
+    if os.path.isfile(sh_path):
+        txt = open(sh_path, encoding="utf-8").read()
+        m = re.search(r"L4_LEAVES=\$\{CLUSTER_L4_LEAVES-([^}]+)\}", txt)
+        if m:
+            out["bin/run_trees.sh"] = [x.strip() for x in m.group(1).split(",") if x.strip()]
+    return out
+
+
 def check_alignment() -> str:
-    """强校验：分类法一致性、提示词一致性、版本号一致性、builtin_taxonomy lint 零错误。"""
+    """强校验：分类法/提示词/版本号/L4默认父叶/默认配置脱敏一致性，以及 builtin_taxonomy lint 零错误。"""
     errors = []
 
     src_tax = sorted(
@@ -115,11 +133,28 @@ def check_alignment() -> str:
 
     if ROOT not in sys.path:
         sys.path.insert(0, ROOT)
+    from cluster_pkg.cfg import AdaptiveConfig, ApiConfig
+    from cluster_pkg.l4_drill import DEFAULT_L4_LEAVES
     from cluster_pkg.tax_store import TaxonomyStore
 
     lint_errs, _ = TaxonomyStore(TAX_DST).lint()
     if lint_errs:
         errors.append(f"builtin_taxonomy lint 失败: {lint_errs[:3]}")
+
+    # 代码层防漂移自检：L4 默认父叶对齐主仓线上、默认模型脱敏、默认关闭 auto_leaf
+    pkg_l4_set = set(DEFAULT_L4_LEAVES)
+    for src_name, prod_leaves in _extract_prod_l4_leaves().items():
+        if set(prod_leaves) != pkg_l4_set:
+            errors.append(
+                f"cluster_pkg.l4_drill.DEFAULT_L4_LEAVES 与 {src_name} 不一致: "
+                f"pkg_only={sorted(pkg_l4_set - set(prod_leaves))}, prod_only={sorted(set(prod_leaves) - pkg_l4_set)}"
+            )
+    default_model = ApiConfig().model
+    if "deepseek-v4.1-flash" in default_model:
+        errors.append(f"cluster_pkg.cfg.ApiConfig.model 残留内网默认模型名: {default_model!r}")
+    ad_def = AdaptiveConfig()
+    if ad_def.auto_leaf:
+        errors.append("cluster_pkg.cfg.AdaptiveConfig.auto_leaf 默认应为 False（防止静默扩充官方叶子）")
 
     if errors:
         raise RuntimeError("防漂移自检失败:\n- " + "\n- ".join(errors))
@@ -149,6 +184,9 @@ def build_packages(out_dir: str, do_sync: bool = True):
         sync_assets()
     version = check_alignment()
     os.makedirs(out_dir, exist_ok=True)
+    for fn in os.listdir(out_dir):
+        if re.fullmatch(r"cluster_pkg-[^/]+(?:-py3-none-any\.whl|\.tar\.gz)", fn):
+            os.unlink(os.path.join(out_dir, fn))
 
     if PKG_DIR not in sys.path:
         sys.path.insert(0, PKG_DIR)

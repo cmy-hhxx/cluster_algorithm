@@ -1,5 +1,5 @@
 {
- "version": "4.8.1",
+ "version": "4.8.2",
  "taxonomy": "three-axis-v4.1 (12 环节 / 7 机制 / 182 模式 + 42 L4 子类；矩阵 67/84 有叶、17 格登记不适用；引用自检通过)",
  "created": "2026-10-28",
  "updated": "2026-11-30",
@@ -48,7 +48,8 @@
   "4.6.0 cluster_pkg 分发就绪升级：新增 OpenAI Chat Completions 协议兼容与自动降级（api.protocol=auto|responses|chat_completions）、既有树脏数据清理 prune_tree/--prune（兼容 L4 4 段路径、零 API 重聚合、备份留痕）、修复无新条目时跳过 l4.force 重跑及 L4 分片对半拆片容错；脱敏示例配置并新增 bin/pack_cluster_pkg.py 一键同步、防漂移自检与打包生成 .whl/.tar.gz 分发产物",
   "4.7.0 AIME 弗吉尼亚 PG 16 + 多帧 Zstd 原生聚类流水线：新增 bin/pg_cluster.py（status / incremental / publish / backfill-l4 / recall），以 PG public.eval_problems 为唯一状态真源，淘汰本地 run_merged 基线与 cases/badcase/goldencase 平铺清单；增量按 cluster_code IS NULL 拉取并经 O(1) Zstd pread 补全 definition/reason，L3+L4 一步跑完分批调 5003 /api/v1/data-core/clusters/bind 回填并单调推进 data_cutoff，未登记组件与失败分片隔离留痕且不阻塞合法行；整树发版流式聚合 PG 并调 pg_data_core.writers publish-cluster --skip-bind 维护 cluster_tree/<model>/v<ver>_<date>/ 与 current 软链；守护默认 15 分钟轮询 + CST 04:00 每日发版（新命中休眠叶即时发版）；问财文件模式保持兼容",
   "4.8.0 AIME 增量/发版全量收口至 Data Core HTTP 租约状态机与跨机鉴权，删除已迁出的 bench_module/ 并清理 AIME 旧文件模式分支：bin/pg_cluster.py 的 L3/L4 拉取改走 POST /clusters/claim（默认 include_payload=true、500 条分批循环、lease=1800s），未登记组件与失败条目显式上报 POST /clusters/fail（unregistered 立即隔离、缺叶 nofit max_attempts=1、瞬时失败 max_attempts=3、中断/阻塞/no-bind 释放 pending）彻底消除 15 分钟毒丸死循环，新增 requeue 子命令封装 POST /clusters/requeue；状态/树/召回查询改走 GET /monitor/summary、/clusters/trees、/query/clusters、/query/traces、/detail 并移除模型名硬编码；树发版保留本地只读流式游标生成 10 件静态交付物并原子切换 current 软链，元数据写库改走 POST /clusters/publish（移除 writers.py 子进程）；抽统一基地址 DATA_CORE_URL（支持 .runtime/pg_endpoint.json 自动发现）与纯密钥 Bearer DATA_CORE_API_TOKEN（.deploy/env.sh 强制 chmod 600）；彻底清理 bin/run_trees.sh、bin/discover_trees.py 等脚本中的 AIME 旧文件模式逻辑，完整保留问财通道",
-  "4.8.1 登记线上新组件 watchlist-ops（自选股操作技能，role=skill → S8 能力装载）并在 S8.M4 下新增 S8.M4.2「技能规范契约缺陷」（181→182 叶，标签 口径），专门承接技能文件已完整加载但文档自身规则/示例/枚举遗漏或与随附脚本契约冲突的问题，与 S8.M3.3（加载失败）和 S8.M4.1（正文被截断）严格互斥；不重判历史条目"
+  "4.8.1 登记线上新组件 watchlist-ops（自选股操作技能，role=skill → S8 能力装载）并在 S8.M4 下新增 S8.M4.2「技能规范契约缺陷」（181→182 叶，标签 口径），专门承接技能文件已完整加载但文档自身规则/示例/枚举遗漏或与随附脚本契约冲突的问题，与 S8.M3.3（加载失败）和 S8.M4.1（正文被截断）严格互斥；不重判历史条目",
+  "4.8.2 对齐 cluster_pkg 与主仓核心聚类口径并强化分发防漂移自检：l4.leaves=auto 对齐主仓线上 12 个已验证父叶（42 子类，新增 all 跑 l4_nodes.json 全量）并统一 L4 prompt 输入块格式；adaptive.auto_leaf 默认关闭（保留 auto_component=true）并在缺叶/越界失败时切换主仓重问措辞且落盘 unresolved_<chunk>.json；修复 path_repair 保留合法行时丢弃 uncertain 标记的 Bug；清理 cfg.py 内网默认模型名（统一 gpt-4.1-mini）；ingestor 补齐 session_problem（scope=session）独立去重键兼容；TaxonomyStore 新增可选 sync_builtin_taxonomy 增量合入新版官方组件/叶子/L4；bin/pack_cluster_pkg.py 新增 L4 父叶/配置脱敏/默认开关自检并在打包时自动清理旧版本 dist 产物"
  ],
  "quality": {
   "evaluation": "audit 双盲 576 条；两人一致的 529 条为金标",

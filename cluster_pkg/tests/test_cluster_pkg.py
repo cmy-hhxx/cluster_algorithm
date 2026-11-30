@@ -326,6 +326,7 @@ class ClusterPkgEndToEndTest(unittest.TestCase):
 
             res3 = run_cluster({
                 "api": {"base_url": srv.base_url, "api_key": "sk-test", "model": "mock-v1"},
+                "adaptive": {"auto_leaf": True},
                 "tree_dir": tree_dir,
                 "input": data_dir,
             })
@@ -638,6 +639,149 @@ class ClusterPkgEndToEndTest(unittest.TestCase):
             with open(os.path.join(tree_dir, "item_index.jsonl"), encoding="utf-8") as fh:
                 paths = {json.loads(ln)["path"] for ln in fh if ln.strip()}
             self.assertEqual(paths, {"S3.M3.2.4"})
+
+    def test_defaults_strict_auto_leaf_unresolved_and_uncertain_preserved(self):
+        """验证默认配置脱敏与 auto_leaf=False：缺叶切主仓措辞并写 unresolved_*.json；重问保留合法行 uncertain=True。"""
+        from cluster_pkg.cfg import AdaptiveConfig, ApiConfig, ClusterParams
+        from cluster_pkg.classifier import BatchClassifier, build_repair_prompt
+
+        self.assertEqual(ApiConfig().model, "gpt-4.1-mini")
+        self.assertTrue(AdaptiveConfig().auto_component)
+        self.assertFalse(AdaptiveConfig().auto_leaf)
+
+        # 1) 验证 path_repair 保留合法行原有的 uncertain=True（修复丢标记 Bug）
+        tax = TaxonomyStore.initialize(os.path.join(self.tmp, "tax_uncertain"))
+        rules, _inv_md, valid = tax.load_stage_rules("S3")
+        valid_id = sorted(valid)[0]
+        valid_id2 = sorted(valid)[1]
+
+        class _StubClient:
+            def __init__(self):
+                self.prompts = []
+                self._n = 0
+
+            def complete_text(self, prompt):
+                self.prompts.append(prompt)
+                self._n += 1
+                if self._n == 1:
+                    return "\n".join([
+                        json.dumps({"seq": 1, "path": valid_id, "uncertain": True}),
+                        json.dumps({"seq": 2, "path": "S3.M9.99", "uncertain": False}),
+                    ])
+                return json.dumps({"seq": 2, "path": valid_id2, "uncertain": False})
+
+        stub = _StubClient()
+        clf = BatchClassifier(
+            stub, tax, ClusterParams(retries=1, path_repair=True), allow_nofit=False, logger=lambda _: None
+        )
+        items = [
+            {"seq": 1, "stage": "S3", "component": "finquery", "label": "边界行", "definition": "d1", "reason": "r1"},
+            {"seq": 2, "stage": "S3", "component": "finquery", "label": "越界行", "definition": "d2", "reason": "r2"},
+        ]
+        assigned, nofit = clf.classify_all(items, chunk_size=10)
+        self.assertEqual(nofit, {})
+        self.assertEqual(assigned[1], (valid_id, True), "合法行原有的 uncertain=True 必须保留")
+        self.assertEqual(assigned[2], (valid_id2, True), "重问修好的行必须标 uncertain=True")
+        self.assertIn("NONE 不是新类别", stub.prompts[-1])
+
+        # 2) 验证默认 auto_leaf=False 时，重问返 NONE 报错并落盘 unresolved_<chunk>.json
+        class _NoneClient:
+            def complete_text(self, prompt):
+                if "正在复核一批上一轮判定被退回的条目" in prompt:
+                    return json.dumps({"seq": 1, "path": "NONE", "uncertain": True})
+                return json.dumps({"seq": 1, "path": "S5.M6.99", "uncertain": False})
+
+        unres_dir = os.path.join(self.tmp, "unres_out")
+        clf2 = BatchClassifier(
+            _NoneClient(), tax, ClusterParams(retries=1, path_repair=True),
+            allow_nofit=False, logger=lambda _: None, unresolved_dir=unres_dir,
+        )
+        with self.assertRaises(RuntimeError):
+            clf2.classify_all(
+                [{"seq": 1, "stage": "S5", "component": "web_fetch", "label": "反向断言", "definition": "d", "reason": "r"}],
+                chunk_size=10,
+            )
+        unres_file = os.path.join(unres_dir, "unresolved_S5_c001.json")
+        self.assertTrue(os.path.isfile(unres_file))
+        with open(unres_file, encoding="utf-8") as fh:
+            recs = json.load(fh)
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["repair"], "none")
+        self.assertEqual(recs[0]["model_path"], "S5.M6.99")
+
+        # 3) 验证 build_repair_prompt 按 allow_nofit 切换措辞
+        p_strict = build_repair_prompt("S5", items[:1], {1: "S5.M6.99"}, rules, tax, allow_nofit=False)
+        p_adapt = build_repair_prompt("S5", items[:1], {1: "S5.M6.99"}, rules, tax, allow_nofit=True)
+        self.assertIn("NONE 不是新类别", p_strict)
+        self.assertIn("自适应建立新叶", p_adapt)
+
+    def test_l4_auto_matches_prod_12_leaves_and_all_includes_15(self):
+        """验证 l4.leaves=auto 严格对齐线上 12 叶（不含 S1.M2.1），而 all 覆盖全部 15 父叶。"""
+        from cluster_pkg.cfg import L4Config
+        from cluster_pkg.l4_drill import DEFAULT_L4_LEAVES, _select_l4_jobs
+
+        tax = TaxonomyStore.initialize(os.path.join(self.tmp, "tax_l4"))
+        self.assertEqual(len(DEFAULT_L4_LEAVES), 12)
+        self.assertNotIn("S1.M2.1", DEFAULT_L4_LEAVES)
+
+        assignments = {1: ("S1.M2.1", False), 2: ("S3.M3.2", False)}
+        items_by_seq = {
+            1: {"seq": 1, "component": "planner-finquery", "label": "l1", "definition": "d1", "reason": "r1"},
+            2: {"seq": 2, "component": "finquery", "label": "l2", "definition": "d2", "reason": "r2"},
+        }
+        jobs_auto = _select_l4_jobs(items_by_seq, assignments, tax, L4Config(enabled=True, leaves="auto", min_items=1))
+        self.assertEqual([j[0] for j in jobs_auto], ["S3.M3.2"])
+
+        jobs_all = _select_l4_jobs(items_by_seq, assignments, tax, L4Config(enabled=True, leaves="all", min_items=1))
+        self.assertEqual(sorted(j[0] for j in jobs_all), ["S1.M2.1", "S3.M3.2"])
+
+    def test_session_problem_ingestion_and_sync_builtin_taxonomy(self):
+        """验证 session_problem 独立去重摄入，以及 sync_builtin_taxonomy 安全增量合入官方更新。"""
+        from cluster_pkg.ingestor import scan_raw_items
+
+        tax = TaxonomyStore.initialize(os.path.join(self.tmp, "tax_sess"))
+        rec = {
+            "session_meta": {"session_id": "s_mix", "question": "混合问题", "request_time": "2026-11-30 10:00:00"},
+            "turns": [{"meta": {"trace_id": "t_mix"},
+                       "problem": [{"problem_id": "p_turn", "component": "finquery", "severity": "P1",
+                                    "label": "轮内报错", "definition": "SQL错", "reason": "err"}]}],
+            "session_problem": [{"problem_id": "p_sess", "component": "watchlist-ops", "severity": "P1",
+                                 "label": "会话级契约缺陷", "definition": "技能规范缺失", "reason": "spec gap"}],
+        }
+        items, unknown, _stats = scan_raw_items("", "", "auto", tax, records=[rec])
+        self.assertEqual(unknown, {})
+        self.assertEqual(len(items), 2)
+        scopes = {it["scope"] for it in items}
+        self.assertEqual(scopes, {"turn", "session"})
+        self.assertNotEqual(items[0]["key"], items[1]["key"])
+
+        # 构造一个缺少 watchlist-ops 和 S8.M4.2、但含本地自定义叶 S5.M3.9 的旧 tree_dir/taxonomy
+        old_tree = os.path.join(self.tmp, "old_tree")
+        old_tax = TaxonomyStore.initialize(os.path.join(old_tree, "taxonomy"))
+        old_tax.components.pop("watchlist-ops", None)
+        old_tax.inv["nodes"] = [n for n in old_tax.inv["nodes"] if n["id"] != "S8.M4.2"]
+        old_tax.leaf_tags.pop("S8.M4.2", None)
+        old_tax.disc.pop("S8.M4.2", None)
+        old_tax.inv["nodes"].append({
+            "id": "S5.M3.9", "l1": "S5", "l2": "M3", "name": "本地自定义熔断",
+            "plain": "熔断", "definition": "自定义熔断", "include": "熔断", "exclude": "普通报错 → `S5.M3.1`。",
+            "components": ["web_search"],
+        })
+        old_tax.leaf_tags["S5.M3.9"] = ["失败"]
+        old_tax.save_all()
+
+        # sync_builtin=False 时不改旧树分类法
+        t_keep = TaxonomyStore.initialize(os.path.join(self.tmp, "stage_keep"), existing_tree_dir=old_tree, sync_builtin=False)
+        self.assertNotIn("S8.M4.2", t_keep.node_map())
+        self.assertNotIn("watchlist-ops", t_keep.components)
+        self.assertIn("S5.M3.9", t_keep.node_map())
+
+        # sync_builtin=True 时安全增量合入官方新增且保留本地自定义叶
+        t_sync = TaxonomyStore.initialize(os.path.join(self.tmp, "stage_sync"), existing_tree_dir=old_tree, sync_builtin=True)
+        self.assertIn("S8.M4.2", t_sync.node_map())
+        self.assertIn("watchlist-ops", t_sync.components)
+        self.assertIn("S5.M3.9", t_sync.node_map())
+        self.assertEqual(t_sync.lint()[0], [])
 
 
 if __name__ == "__main__":

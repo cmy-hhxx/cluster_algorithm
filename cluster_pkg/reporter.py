@@ -302,6 +302,7 @@ def aggregate_and_deliver(
                 "batch_id": it.get("batch_id", ""),
                 "model": it.get("model", ""),
                 "channel": it.get("channel", ""),
+                "scope": it.get("scope", "turn"),
                 "src_rel": it.get("src_rel", ""),
                 "question": it.get("question", ""),
                 "turn_index": it.get("turn_index", 0),

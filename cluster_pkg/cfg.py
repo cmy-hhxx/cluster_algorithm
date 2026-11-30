@@ -33,7 +33,7 @@ def _as_endpoints(raw: Any) -> List[str]:
 class ApiConfig:
     endpoints: List[str] = field(default_factory=list)
     api_key: str = ""
-    model: str = "deepseek-v4.1-flash"
+    model: str = "gpt-4.1-mini"
     protocol: str = "auto"           # auto | responses | chat_completions
     timeout: int = 600
     max_output_tokens: int = 32768
@@ -60,14 +60,14 @@ class ClusterParams:
 class AdaptiveConfig:
     enabled: bool = True
     auto_component: bool = True
-    auto_leaf: bool = True
+    auto_leaf: bool = False
     min_leaf_items: int = 1
 
 
 @dataclass
 class L4Config:
     enabled: bool = True
-    leaves: str = "auto"             # "auto"=l4_nodes.json 全部已登记父叶；""=关闭；或逗号分隔叶 id
+    leaves: str = "auto"             # "auto"=主仓线上 12 个已验证父叶（42 子类）；"all"=l4_nodes.json 全量；""=关闭；或逗号分隔叶 id
     min_items: int = 1
     chunk_size: int = 60
     force: bool = False
@@ -81,6 +81,7 @@ class ClusterConfig:
     output_dir: str = ""
     cases_path: str = ""
     taxonomy_dir: str = ""
+    sync_builtin_taxonomy: bool = False
     work_dir: str = ""
     channel: str = "auto"
     mode: str = "auto"               # auto | incremental | full | rebuild
@@ -120,7 +121,7 @@ class ClusterConfig:
             or os.environ.get("EVAL_GATEWAY_API_KEY")
             or "dummy"
         ).strip()
-        model = str(api_raw.get("model") or raw.get("model") or os.environ.get("CLUSTER_MODEL") or "deepseek-v4.1-flash").strip()
+        model = str(api_raw.get("model") or raw.get("model") or os.environ.get("CLUSTER_MODEL") or "gpt-4.1-mini").strip()
         proto_raw = str(
             api_raw.get("protocol") or raw.get("protocol") or os.environ.get("CLUSTER_API_PROTOCOL") or "auto"
         ).strip().lower()
@@ -162,7 +163,7 @@ class ClusterConfig:
             adaptive = AdaptiveConfig(
                 enabled=en,
                 auto_component=en and bool(ad_dict.get("auto_component", True)),
-                auto_leaf=en and bool(ad_dict.get("auto_leaf", True)),
+                auto_leaf=en and bool(ad_dict.get("auto_leaf", False)),
                 min_leaf_items=max(1, int(ad_dict.get("min_leaf_items", 1))),
             )
 
@@ -200,6 +201,7 @@ class ClusterConfig:
             output_dir=output_dir,
             cases_path=cases_path,
             taxonomy_dir=taxonomy_dir,
+            sync_builtin_taxonomy=bool(raw.get("sync_builtin_taxonomy", False)),
             work_dir=work_dir,
             channel=str(raw.get("channel") or "auto").strip() or "auto",
             mode=mode,
