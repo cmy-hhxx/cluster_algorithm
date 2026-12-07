@@ -41,6 +41,14 @@
    "note": "沙箱脚本（.py/.js/.mjs/.cjs/.ts/.sh/.bash）；2026-11-03 补 .sh，2026-11-11 补 .mjs/.cjs/.ts（AIME Expert 出现 payment-engine/smoke.mjs）"
   },
   {
+   "id": "bare_script",
+   "match": "^[A-Za-z0-9_.-]+\\.(py|js|mjs|cjs|ts|sh|bash)$",
+   "tool": "shell",
+   "label": "代码解释器（沙箱脚本）",
+   "stage": "S4",
+   "note": "不带路径前缀的裸脚本名（如 scanner_catalog.py），归代码解释器 S4"
+  },
+  {
    "id": "understand_image_channel",
    "match": "^understand[-_]image([-_]\\d+)?$",
    "tool": "understand_image",

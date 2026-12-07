@@ -2,13 +2,21 @@
 # -*- coding: utf-8 -*-
 """归类与网关探活确定性单测（不联网，脚本化桩响应）。"""
 import importlib.util
+import io
 import json
 import os
 import shutil
+import sys
 import tempfile
 import unittest
+import urllib.error
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if os.path.join(ROOT, "bin") not in sys.path:
+    sys.path.insert(0, os.path.join(ROOT, "bin"))
+
+import cluster as CLU  # noqa: E402
 
 
 def _load_classify(log_path):
@@ -155,6 +163,121 @@ class GatewayProbeTest(unittest.TestCase):
         got, tries = self._probe_run(fail_times=0)
         self.assertEqual(got, ["gw-a"])
         self.assertEqual(tries, 1)
+
+
+def _load_l4_apply():
+    spec = importlib.util.spec_from_file_location(
+        "l4_apply_under_test", os.path.join(ROOT, "bin", "l4_apply.py")
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class ThrottleBackoffTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="test_backoff_")
+        self.C = _load_classify(os.path.join(self.tmp, "rep.jsonl"))
+        self.C.REQUEST_ATTEMPTS = 6
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _run_with_429(self, retry_after_hdr: str, fail_count: int):
+        sleeps = []
+        calls = {"n": 0}
+
+        class _FakeResp:
+            def read(self):
+                return json.dumps({"output": []}).encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class _FakeOpener:
+            def open(self, req, timeout=None):
+                calls["n"] += 1
+                if calls["n"] <= fail_count:
+                    raise urllib.error.HTTPError(
+                        req.full_url, 429, "Too Many Requests",
+                        {"Retry-After": retry_after_hdr}, io.BytesIO(b"rate limit")
+                    )
+                return _FakeResp()
+
+        with (
+            mock.patch.object(self.C, "opener", return_value=_FakeOpener()),
+            mock.patch.object(self.C.time, "sleep", side_effect=lambda s: sleeps.append(s)),
+        ):
+            self.C.call(["http://stub"], "prompt")
+        return sleeps
+
+    def test_retry_after_1_does_not_override_exponential_backoff(self):
+        sleeps = self._run_with_429("1", 3)
+        self.assertEqual(len(sleeps), 3)
+        self.assertGreaterEqual(sleeps[0], 2.0)
+        self.assertGreaterEqual(sleeps[1], 4.0)
+        self.assertGreaterEqual(sleeps[2], 8.0)
+
+    def test_large_retry_after_honored_over_backoff(self):
+        sleeps = self._run_with_429("12", 1)
+        self.assertEqual(len(sleeps), 1)
+        self.assertGreaterEqual(sleeps[0], 12.0)
+
+
+class L4ChunkHalvingTest(unittest.TestCase):
+    def setUp(self):
+        self.L4 = _load_l4_apply()
+        self.subs = (
+            ["S3.M3.2.1", "S3.M3.2.2"],
+            "| `S3.M3.2.1` | 子类1 | d1 | 收：a | 不收：b |\n| `S3.M3.2.2` | 子类2 | d2 | 收：b | 不收：a |",
+        )
+
+    def _rows(self, seqs):
+        return [{"seq": s, "component": "finquery", "label": f"L{s}", "definition": "d", "reason": "r"} for s in seqs]
+
+    def test_halves_chunk_when_batch_drops_rows(self):
+        import re
+
+        def fake_call(_gws, prompt):
+            body = prompt.split("## 待归类条目", 1)[-1]
+            seqs = [int(x) for x in re.findall(r'"seq":\s*(\d+)', body)]
+            if len(seqs) >= 4:
+                # 4 条批量缺返回最后 1 条 -> 触发拆片
+                seqs = seqs[:-1]
+            text = "\n".join(json.dumps({"seq": s, "path": "S3.M3.2.1", "edge": False}) for s in seqs)
+            return {"output": [{"content": [{"type": "output_text", "text": text}]}]}
+
+        with mock.patch.object(self.L4.CL, "call", side_effect=fake_call):
+            out = self.L4.judge_chunk(["http://stub"], "S3.M3.2", self.subs, self._rows([1, 2, 3, 4]))
+        self.assertEqual({r["seq"] for r in out}, {1, 2, 3, 4})
+
+    def test_single_failing_item_dropped_without_losing_others(self):
+        import re
+
+        def fake_call(_gws, prompt):
+            body = prompt.split("## 待归类条目", 1)[-1]
+            seqs = [int(x) for x in re.findall(r'"seq":\s*(\d+)', body)]
+            kept = [s for s in seqs if s != 3]
+            text = "\n".join(json.dumps({"seq": s, "path": "S3.M3.2.1", "edge": False}) for s in kept)
+            return {"output": [{"content": [{"type": "output_text", "text": text}]}]}
+
+        with mock.patch.object(self.L4.CL, "call", side_effect=fake_call):
+            out = self.L4.judge_chunk(["http://stub"], "S3.M3.2", self.subs, self._rows([1, 2, 3, 4]))
+        self.assertEqual({r["seq"] for r in out}, {1, 2, 4})
+
+
+class ComponentRegistrationTest(unittest.TestCase):
+    def test_new_skills_and_bare_script_mapping(self):
+        CLU._CMAP = None
+        CLU._PATTERNS = None
+        tool, _, stage = CLU.canon_component("scanner_catalog.py")
+        self.assertEqual((tool, stage), ("shell", "S4"))
+        for skill in ("stock-analysis", "ticker-recommender", "recommendation-result-enhancement"):
+            tool_s, _, stage_s = CLU.canon_component(skill)
+            self.assertEqual((tool_s, stage_s), (skill, "S8"))
 
 
 if __name__ == "__main__":

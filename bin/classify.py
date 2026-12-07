@@ -10,7 +10,7 @@
 输出写到 <run>/assign/<chunk>.out.jsonl，每行 {"seq":..,"path":"S3.M4.1","edge":false}。
 已存在且 seq 完整的 .out.jsonl 会跳过（--force 强制重跑）。
 """
-import argparse, concurrent.futures, itertools, json, os, re, sys, threading, time, urllib.request
+import argparse, concurrent.futures, itertools, json, os, random, re, sys, threading, time, urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GATEWAYS = [u.strip().rstrip("/") for u in os.environ.get(
@@ -129,8 +129,9 @@ def call(gateways, prompt):
             except Exception as e:  # noqa: BLE001
                 last = e
                 if _is_throttle(e):
-                    wait = _retry_after(e) or min(60, 2 * (2 ** attempt))
-                    log(f"  限流 {getattr(e, 'code', '?')}，{wait:.0f}s 后重试（第 {attempt + 1}/{attempts} 轮）")
+                    backoff = min(60.0, 2.0 * (2 ** attempt))
+                    wait = max(_retry_after(e), backoff) + random.uniform(0.0, 1.5)
+                    log(f"  限流 {getattr(e, 'code', '?')}，{wait:.1f}s 后重试（第 {attempt + 1}/{attempts} 轮）")
                     time.sleep(wait)
                     throttled = True
                     break

@@ -1180,5 +1180,23 @@
   "label": "自选股操作技能",
   "role": "skill",
   "stage": "S8"
+ },
+ "stock-analysis": {
+  "tool": "stock-analysis",
+  "label": "个股分析技能",
+  "role": "skill",
+  "stage": "S8"
+ },
+ "ticker-recommender": {
+  "tool": "ticker-recommender",
+  "label": "标的推荐技能",
+  "role": "skill",
+  "stage": "S8"
+ },
+ "recommendation-result-enhancement": {
+  "tool": "recommendation-result-enhancement",
+  "label": "推荐结果增强技能",
+  "role": "skill",
+  "stage": "S8"
  }
 }

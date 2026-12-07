@@ -70,6 +70,19 @@ def judge_chunk(gateways, leaf, subs, rows):
             last = f'rows {len(out)}/{len(want)}, badpath {len(bad)}'
         except Exception as e:  # noqa: BLE001
             last = str(e)[:120]
+    if len(rows) >= 2:
+        mid = len(rows) // 2
+        print(f'  {leaf}: L4 分片对半拆片 {len(rows)} -> {mid}+{len(rows) - mid} ({last})')
+        merged_out, sub_errs = [], []
+        for part in (rows[:mid], rows[mid:]):
+            try:
+                merged_out.extend(judge_chunk(gateways, leaf, subs, part))
+            except Exception as err:  # noqa: BLE001
+                sub_errs.append(str(err))
+                print(f'  FAIL {leaf} ({len(part)} 条): {err}')
+        if merged_out:
+            return merged_out
+        raise RuntimeError(f'{leaf} chunk failed: {"; ".join(sub_errs) or last}')
     raise RuntimeError(f'{leaf} chunk failed: {last}')
 
 
