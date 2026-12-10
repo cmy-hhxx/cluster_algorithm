@@ -1,5 +1,5 @@
 {
- "version": "4.9.2",
+ "version": "4.9.3",
  "taxonomy": "three-axis-v4.1 (12 环节 / 7 机制 / 182 模式 + 42 基线 L4 子类 + 动态 L4 演化引擎；矩阵 67/84 有叶、17 格登记不适用；182/182 判别器全覆盖)",
  "created": "2026-10-28",
  "updated": "2026-12-10",
@@ -53,7 +53,8 @@
   "4.8.3 登记线上 3 个新 skill 组件（stock-analysis / ticker-recommender / recommendation-result-enhancement → S8 能力装载）并在 component_patterns.json 新增 bare_script 规则归 S4（解决 scanner_catalog.py 等裸脚本触发毒丸隔离）；修复 bin/classify.py 中 429 响应携带 Retry-After: 1 时覆盖 2/4/8/16/32/60s 指数退避的问题并加入随机抖动；为 bin/l4_apply.py 增加失败分片递归对半拆片以降低 L4 漏钻",
   "4.9.0 提示词与判别器精准优化 + 零热路径损耗的动态 L4 演化引擎：bin/classify.py 首轮与重问 prompt 注入 matrix_na.json 空位转向说明并安全清洗外包裹符号；taxonomy/discriminators.json 补齐全部 48 个缺失条目达成 182/182 全覆盖，prompts/01_assign.md 增补 S1/S3/S10/S12 高频混淆边界裁决并重导出 INV_S*.md；精简强化 prompts/03_l4_assign.md（先排后选 + 轻量级 unfit 信号）并收紧 S9.M2.1/S9.M2.2 互斥边界（修复 S9.M2.2.3 悬空引用）；新增 bin/l4_registry.py（静态基线 + 运行态 l4_dynamic.json 双层叠加与快照回滚）及 bin/l4_evolve.py + prompts/06_l4_extend.md（支持新大叶自动拆 L4 与已有父叶按 unfit 动态扩子类，四道硬门禁校验 + 每日发版前自动演化 + pg_cluster.py evolve-l4 / rollback-l4）",
   "4.9.1 修复 bin/l4_registry.runtime_dir(data_root) 传入 Path 对象时调用 .strip() 报错的回归缺陷（统一 os.fspath 归一化），同步加固 cluster_pkg.cfg._resolve_path / ClusterConfig.from_source 全面兼容 os.PathLike，并将测试桩改为 Path 覆盖全量单测",
-  "4.9.2 治理动态 L4 命名与跨 L3 重叠缺陷（同步覆盖 cluster_pkg）：prompts/02_l4_induct.md 与 06_l4_extend.md 禁止整改祈使动词命名与侵占兄弟 L3；bin/l4_evolve.py 与 cluster_pkg/l4_evolve.py 门禁 2/3 新增祈使动词前缀拦截（IMPERATIVE_PREFIXES）、父叶套壳/同环节兄弟 L3 语义查重及更紧的试判分布阈值（max_share<=0.75, min_share>=0.08）；统一 taxonomy/l4_nodes.json 内 17 个历史动词命名；升级 pg_cluster.py rollback-l4 自动将 PG 绑定降级回 3 段父叶并写入 14 天冷却期"
+  "4.9.2 治理动态 L4 命名与跨 L3 重叠缺陷（同步覆盖 cluster_pkg）：prompts/02_l4_induct.md 与 06_l4_extend.md 禁止整改祈使动词命名与侵占兄弟 L3；bin/l4_evolve.py 与 cluster_pkg/l4_evolve.py 门禁 2/3 新增祈使动词前缀拦截（IMPERATIVE_PREFIXES）、父叶套壳/同环节兄弟 L3 语义查重及更紧的试判分布阈值（max_share<=0.75, min_share>=0.08）；统一 taxonomy/l4_nodes.json 内 17 个历史动词命名；升级 pg_cluster.py rollback-l4 自动将 PG 绑定降级回 3 段父叶并写入 14 天冷却期",
+  "4.9.3 双端接入 L4 统一 Lint、澄清 S9 跨 L3 边界并修复 force 重钻死循环：bin/taxonomy_lint.py 与 cluster_pkg/tax_store.py 同步校验 l4_nodes.json（祈使动词/悬空引用/自我引用/父叶套壳/跨 L3 重叠/同父叶重名）；taxonomy/l4_nodes.json 规范化 26 处「兄弟 .N」简写并补全 S9 期间/方向/合计跨 L3 排他边界；修复 bin/pg_cluster.py run_backfill_l4_model(force=True) 无限重拉前 500 条及保留旧 edge 标记的问题（优先 RO 单调游标、HTTP 回退 seen_pids 去重）"
  ],
  "quality": {
   "evaluation": "audit 双盲 576 条；两人一致的 529 条为金标",

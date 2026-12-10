@@ -287,6 +287,31 @@ class L4RegistryAndEvolveTest(unittest.TestCase):
         # consumed unfit 已标完，不会重复触发
         self.assertEqual(l4_registry.load_unfit_candidates(consumed_ids=set(l4_registry.load_evolve_state()["consumed_unfit_pids"])), [])
 
+    def test_taxonomy_lint_catches_bad_l4_nodes(self):
+        from cluster_pkg.tax_store import TaxonomyStore
+
+        tax = TaxonomyStore(os.path.join(ROOT, "taxonomy"))
+        bad_l4 = dict(tax.l4_nodes)
+        bad_l4["S5.M4.1.1"] = {
+            "name": "修正实体错配",
+            "definition": "抓成别家公司",
+            "include": "他公司",
+            "exclude": "过期 → S5.M4.1.99",
+            "plain": "错实体",
+        }
+        bad_l4["S5.M4.1.2"] = {
+            "name": "搜回过期页面",
+            "definition": "网页日期早于目标期",
+            "include": "过期网页",
+            "exclude": "→ S5.M4.1.1",
+            "plain": "过期",
+        }
+        errs, _ = tax.lint(l4_nodes=bad_l4)
+        codes = {e["code"] for e in errs}
+        self.assertIn("l4_imperative_name", codes)
+        self.assertIn("l4_dangling_ref", codes)
+        self.assertIn("l4_sibling_l3_overlap", codes)
+
 
 if __name__ == "__main__":
     unittest.main()

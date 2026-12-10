@@ -15,8 +15,24 @@ PROMPTS_DIR = os.path.join(PKG_DIR, "prompts")
 
 MECHS = ["M1", "M2", "M3", "M4", "M5", "M6", "M7"]
 VAGUE_WORDS = ("其他", "杂项", "未知", "miscellaneous", "其它")
+IMPERATIVE_PREFIXES = (
+    "修正", "修复", "补齐", "补上", "核对", "校验", "校正", "区分", "对齐",
+    "加强", "优化", "完善", "避免", "杜绝", "禁止", "收住", "忠实", "改取",
+    "确保", "提升", "改善", "规范", "排查",
+)
 OLD_REF_RE = re.compile(r"\b([PQA])\.(M[1-7])\.(\d+)\b")
 PATH_REF_RE = re.compile(r"\b(S\d+)\.(M[1-7])\.(\d+)\b")
+ANY_REF_RE = re.compile(r"\b(S\d+\.M[1-7]\.\d+(?:\.\d+)?)\b")
+
+
+def _bigrams(text: str) -> set[str]:
+    clean = "".join(ch for ch in (text or "").lower() if "\u4e00" <= ch <= "\u9fff" or ch.isalnum())
+    return {clean[i : i + 2] for i in range(len(clean) - 1)} if len(clean) >= 2 else ({clean} if clean else set())
+
+
+def _bigram_jaccard(a: str, b: str) -> float:
+    ba, bb = _bigrams(a), _bigrams(b)
+    return len(ba & bb) / max(1, len(ba | bb)) if (ba and bb) else 0.0
 
 GATE_QUESTIONS = {
     "M1": "这一环该做的动作，一点都没做？",
@@ -398,12 +414,13 @@ class TaxonomyStore:
         ]
         return (max(nums) if nums else 0) + 1
 
-    def lint(self, inv=None, leaf_tags=None, disc=None, comp2l1=None, matrix_na=None):
+    def lint(self, inv=None, leaf_tags=None, disc=None, comp2l1=None, matrix_na=None, l4_nodes=None):
         inv = self.inv if inv is None else inv
         leaf_tags = self.leaf_tags if leaf_tags is None else leaf_tags
         disc = self.disc if disc is None else disc
         comp2l1 = self.comp2l1 if comp2l1 is None else comp2l1
         matrix_na = self.matrix_na if matrix_na is None else matrix_na
+        l4_nodes = self.l4_nodes if l4_nodes is None else l4_nodes
 
         nodes = inv["nodes"]
         ids = [n["id"] for n in nodes]
@@ -494,6 +511,60 @@ class TaxonomyStore:
                     err("matrix_hole", f"{s_}.{m_}: 无叶子且未在 matrix_na.json 登记理由")
                 elif has and decl:
                     err("matrix_stale_na", f"{s_}.{m_}: 已有叶子但 matrix_na.json 仍登记不适用")
+
+        if isinstance(l4_nodes, dict) and l4_nodes:
+            l4_idset = set(l4_nodes)
+            all_valid = idset | l4_idset
+            nodes_by_id = {n["id"]: n for n in nodes}
+            nodes_by_l1 = collections.defaultdict(list)
+            for n in nodes:
+                nodes_by_l1[n["l1"]].append(n)
+            l4_names_by_parent = collections.defaultdict(lambda: collections.defaultdict(list))
+
+            for lid, ln in sorted(l4_nodes.items()):
+                if not re.fullmatch(r"S\d+\.M[1-7]\.\d+\.\d+", lid):
+                    err("l4_bad_id", f"{lid}: L4 id 不符合 S<段>.M<机制>.<序号>.<序号>")
+                    continue
+                parent = lid.rsplit(".", 1)[0]
+                if parent not in idset:
+                    err("l4_orphan_parent", f"{lid}: 父叶 {parent} 不在 inventory.json")
+                for k in ("name", "definition", "include", "exclude", "plain"):
+                    if not str(ln.get(k, "")).strip():
+                        err("l4_empty_field", f"{lid}: {k} 为空")
+                lname = str(ln.get("name") or "").strip()
+                if any(v in lname.lower() or v in lname for v in VAGUE_WORDS):
+                    err("l4_fallback_bucket", f"{lid}: 名称含兜底词「{lname}」")
+                if lname.startswith(IMPERATIVE_PREFIXES):
+                    err("l4_imperative_name", f"{lid}: 名称不得以整改祈使动词开头「{lname}」")
+                l4_names_by_parent[parent][lname].append(lid)
+
+                for k in ("definition", "include", "exclude", "plain"):
+                    txt = str(ln.get(k, "") or "")
+                    for pre, m, num in OLD_REF_RE.findall(txt):
+                        err("l4_stale_ref", f"{lid}.{k}: 旧口径引用 {pre}.{m}.{num}")
+                    for ref in ANY_REF_RE.findall(txt):
+                        if ref not in all_valid:
+                            err("l4_dangling_ref", f"{lid}.{k}: 引用了不存在的节点 {ref}")
+                    if re.search(rf"\b{re.escape(lid)}\b", txt):
+                        err("l4_self_ref", f"{lid}.{k}: 排他项引用了自己")
+                    if k == "exclude" and ("其他" in txt or "其它" in txt):
+                        err("l4_fallback_exclude", f"{lid}.exclude: 用「其他」当排他项")
+
+                l4_txt = lname + str(ln.get("definition") or "")
+                pm = nodes_by_id.get(parent)
+                if pm and _bigram_jaccard(l4_txt, pm.get("name", "") + pm.get("definition", "")) >= 0.55:
+                    err("l4_parent_overlap", f"{lid}: 与父叶 {parent} 语义套壳重叠")
+                l1_seg = parent.split(".")[0]
+                for sib in nodes_by_l1.get(l1_seg, ()):
+                    if sib["id"] == parent:
+                        continue
+                    if lname == sib.get("name") or _bigram_jaccard(l4_txt, sib.get("name", "") + sib.get("definition", "")) >= 0.55:
+                        err("l4_sibling_l3_overlap", f"{lid}: 侵占同环节兄弟 L3 {sib['id']}（{sib.get('name', '')}）")
+
+            for parent, by_nm in l4_names_by_parent.items():
+                for nm, cids in by_nm.items():
+                    if len(cids) > 1:
+                        err("l4_dup_name", f"{parent} 下 L4 同名「{nm}」：{cids}")
 
         return errors, warnings
 

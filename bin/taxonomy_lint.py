@@ -10,7 +10,23 @@ import argparse, collections, json, os, re, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OLD_REF = re.compile(r"\b([PQA])\.(M[1-7])\.(\d+)\b")
 PATH_REF = re.compile(r"\b(S\d+)\.(M[1-7])\.(\d+)\b")
+ANY_REF = re.compile(r"\b(S\d+\.M[1-7]\.\d+(?:\.\d+)?)\b")
 VAGUE = ("其他", "杂项", "未知", " miscellaneous", "其它")
+IMPERATIVE_PREFIXES = (
+    "修正", "修复", "补齐", "补上", "核对", "校验", "校正", "区分", "对齐",
+    "加强", "优化", "完善", "避免", "杜绝", "禁止", "收住", "忠实", "改取",
+    "确保", "提升", "改善", "规范", "排查",
+)
+
+
+def _bigrams(text: str) -> set[str]:
+    clean = "".join(ch for ch in (text or "").lower() if "\u4e00" <= ch <= "\u9fff" or ch.isalnum())
+    return {clean[i : i + 2] for i in range(len(clean) - 1)} if len(clean) >= 2 else ({clean} if clean else set())
+
+
+def _bigram_jaccard(a: str, b: str) -> float:
+    ba, bb = _bigrams(a), _bigrams(b)
+    return len(ba & bb) / max(1, len(ba | bb)) if (ba and bb) else 0.0
 
 
 def load(name):
@@ -140,6 +156,65 @@ def main():
             elif has and decl:
                 err("matrix_stale_na", f"{s_}.{m_}: 已有叶子但 matrix_na.json 仍登记为不适用")
 
+    # 4c. L4 子类一致性、命名规范与跨 L3 防重叠校验
+    try:
+        l4_nodes = load("l4_nodes.json")
+    except FileNotFoundError:
+        l4_nodes = {}
+    if isinstance(l4_nodes, dict) and l4_nodes:
+        l4_idset = set(l4_nodes)
+        all_valid = idset | l4_idset
+        nodes_by_id = {n["id"]: n for n in nodes}
+        nodes_by_l1 = collections.defaultdict(list)
+        for n in nodes:
+            nodes_by_l1[n["l1"]].append(n)
+        l4_names_by_parent = collections.defaultdict(lambda: collections.defaultdict(list))
+
+        for lid, ln in sorted(l4_nodes.items()):
+            if not re.fullmatch(r"S\d+\.M[1-7]\.\d+\.\d+", lid):
+                err("l4_bad_id", f"{lid}: L4 id 不符合 S<段>.M<机制>.<序号>.<序号>")
+                continue
+            parent = lid.rsplit(".", 1)[0]
+            if parent not in idset:
+                err("l4_orphan_parent", f"{lid}: 父叶 {parent} 不在 inventory.json")
+            for k in ("name", "definition", "include", "exclude", "plain"):
+                if not str(ln.get(k, "")).strip():
+                    err("l4_empty_field", f"{lid}: {k} 为空")
+            lname = str(ln.get("name") or "").strip()
+            if any(v in lname.lower() or v in lname for v in VAGUE):
+                err("l4_fallback_bucket", f"{lid}: 名称含兜底词「{lname}」")
+            if lname.startswith(IMPERATIVE_PREFIXES):
+                err("l4_imperative_name", f"{lid}: 名称不得以整改祈使动词开头「{lname}」")
+            l4_names_by_parent[parent][lname].append(lid)
+
+            for k in ("definition", "include", "exclude", "plain"):
+                txt = str(ln.get(k, "") or "")
+                for pre, m, num in OLD_REF.findall(txt):
+                    err("l4_stale_ref", f"{lid}.{k}: 旧口径引用 {pre}.{m}.{num}")
+                for ref in ANY_REF.findall(txt):
+                    if ref not in all_valid:
+                        err("l4_dangling_ref", f"{lid}.{k}: 引用了不存在的节点 {ref}")
+                if re.search(rf"\b{re.escape(lid)}\b", txt):
+                    err("l4_self_ref", f"{lid}.{k}: 排他项引用了自己")
+                if k == "exclude" and ("其他" in txt or "其它" in txt):
+                    err("l4_fallback_exclude", f"{lid}.exclude: 用「其他」当排他项")
+
+            l4_txt = lname + str(ln.get("definition") or "")
+            pm = nodes_by_id.get(parent)
+            if pm and _bigram_jaccard(l4_txt, pm.get("name", "") + pm.get("definition", "")) >= 0.55:
+                err("l4_parent_overlap", f"{lid}: 与父叶 {parent} 语义套壳重叠")
+            l1_seg = parent.split(".")[0]
+            for sib in nodes_by_l1.get(l1_seg, ()):
+                if sib["id"] == parent:
+                    continue
+                if lname == sib.get("name") or _bigram_jaccard(l4_txt, sib.get("name", "") + sib.get("definition", "")) >= 0.55:
+                    err("l4_sibling_l3_overlap", f"{lid}: 侵占同环节兄弟 L3 {sib['id']}（{sib.get('name', '')}）")
+
+        for parent, by_nm in l4_names_by_parent.items():
+            for nm, cids in by_nm.items():
+                if len(cids) > 1:
+                    err("l4_dup_name", f"{parent} 下 L4 同名「{nm}」：{cids}")
+
     # 5. sample size
     if counts:
         thin = [(n["id"], counts.get(n["id"], 0)) for n in nodes if counts.get(n["id"], 0) < 10]
@@ -154,7 +229,7 @@ def main():
            "items": errors + warnings}
     if a.json:
         json.dump(out, open(a.json, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
-    print(f"taxonomy: leaves={len(nodes)} errors={len(errors)} warnings={len(warnings)}")
+    print(f"taxonomy: leaves={len(nodes)} l4={len(l4_nodes)} errors={len(errors)} warnings={len(warnings)}")
     if out["error_codes"]:
         print("errors:", json.dumps(out["error_codes"], ensure_ascii=False))
     if out["warning_codes"]:

@@ -1140,6 +1140,30 @@ class ClusterPkgEndToEndTest(unittest.TestCase):
         self.assertEqual(c2.output_dir, os.path.abspath(os.path.join(self.tmp, "rel_out")))
         self.assertEqual(c2.taxonomy_dir, os.path.abspath(str(tax_d)))
 
+    def test_tax_store_lint_catches_l4_defects(self):
+        """验证 TaxonomyStore.lint 拦截 L4 祈使动词命名、悬空引用与跨 L3 重叠。"""
+        tax = TaxonomyStore(os.path.join(PKG_DIR, "builtin_taxonomy"))
+        bad_l4 = dict(tax.l4_nodes)
+        bad_l4["S5.M4.1.1"] = {
+            "name": "修正实体错配",
+            "definition": "抓回他公司页面",
+            "include": "他公司",
+            "exclude": "→ S5.M4.1.99",
+            "plain": "错实体",
+        }
+        bad_l4["S5.M4.1.2"] = {
+            "name": "搜回过期页面",
+            "definition": "网页日期过期",
+            "include": "过期",
+            "exclude": "→ S5.M4.1.1",
+            "plain": "过期",
+        }
+        errs, _ = tax.lint(l4_nodes=bad_l4)
+        codes = {e["code"] for e in errs}
+        self.assertIn("l4_imperative_name", codes)
+        self.assertIn("l4_dangling_ref", codes)
+        self.assertIn("l4_sibling_l3_overlap", codes)
+
 
 if __name__ == "__main__":
     unittest.main()

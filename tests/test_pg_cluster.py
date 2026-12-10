@@ -786,6 +786,102 @@ class TestPGClusterHTTP(unittest.TestCase):
             with mock.patch.object(PG, "_make_backend", return_value=backend):
                 self.assertEqual(PG.cmd_rollback_l4(args_rb), 0)
 
+    def test_force_backfill_l4_terminates_without_infinite_loop(self):
+        # 1) HTTP 回退分支：重复返回已见过 pid 且 limit=0 时必须立即终止，并刷新 is_edge=False
+        row_a = _sample_row(
+            701,
+            trace_id="t701",
+            session_id="s701",
+            problem_index=0,
+            component="终稿生成轮",
+            cluster_code="S9.M2.1.2",
+            is_edge=True,
+            problem_detail={"definition": "母公司", "reason": "r"},
+        )
+        backend = FakeDataCoreBackend(data_root=self.data_root, pending_rows=[], l4_rows=[row_a])
+        # 让 claim(force_l4=True) 每次都返回同一批（模拟 5003 无游标重复返回）
+        def fake_claim(model, **kw):
+            return [dict(backend.l4_queue[701], problem_detail={"definition": "母公司", "reason": "r"})]
+
+        backend.claim_clusters = fake_claim  # type: ignore[method-assign]
+
+        def fake_l4(work_dir, leaves_csv, concurrency, force=False):
+            with open(os.path.join(work_dir, "assign", "zz_l4.out.jsonl"), "w", encoding="utf-8") as fh:
+                for line in open(os.path.join(work_dir, "items.jsonl"), encoding="utf-8"):
+                    seq = json.loads(line)["seq"]
+                    fh.write(json.dumps({"seq": seq, "path": "S9.M2.1.2", "edge": False}) + "\n")
+            return 0
+
+        res_http = PG.run_backfill_l4_model(
+            backend,
+            "aime_fast",
+            ["S9.M2.1"],
+            force=True,
+            limit=0,
+            claim_batch_size=1,
+            l4_runner=fake_l4,
+            gateway_checker=lambda: ["http://gw"],
+        )
+        self.assertEqual(res_http["candidates"], 1)
+        self.assertEqual(res_http["bound"], 1)
+        self.assertFalse(backend.bind_calls[0]["bindings"][0]["is_edge"], "force 重钻应允许刷新旧 edge=True 为 False")
+
+        # 2) RO 游标分支：按 problem_id > after_pid 严格递增翻页直到空
+        ro_rows = [
+            {
+                "problem_id": pid,
+                "component": "终稿生成轮",
+                "label": f"l{pid}",
+                "cluster_code": "S9.M2.1.2",
+                "is_edge": True,
+                "scope": "turn",
+                "turn_index": 0,
+                "problem_index": 0,
+                "attr_offset": 0,
+                "attr_len": 10,
+                "attr_rel": "r.zst",
+                "session_id": f"s{pid}",
+            }
+            for pid in (801, 802, 803)
+        ]
+
+        class _FakeCur:
+            def __init__(self, data):
+                self._data = data
+
+            def fetchall(self):
+                return self._data
+
+        class _FakeConn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def execute(self, _sql, params):
+                _model, after_pid, _exact, _pref, lim = params
+                return _FakeCur([r for r in ro_rows if r["problem_id"] > after_pid][:lim])
+
+        backend_ro = FakeDataCoreBackend(
+            data_root=self.data_root,
+            blobs={("r.zst", 0, 10): {"turns": [{"problem": [{"definition": "d", "reason": "r"}]}]}},
+        )
+        backend_ro.connect_ro = lambda _app="ro": _FakeConn()  # type: ignore[attr-defined]
+        res_ro = PG.run_backfill_l4_model(
+            backend_ro,
+            "aime_fast",
+            ["S9.M2.1"],
+            force=True,
+            limit=0,
+            claim_batch_size=2,
+            l4_runner=fake_l4,
+            gateway_checker=lambda: ["http://gw"],
+        )
+        self.assertEqual(res_ro["candidates"], 3)
+        self.assertEqual(res_ro["bound"], 3)
+        self.assertEqual([b["problem_id"] for c in backend_ro.bind_calls for b in c["bindings"]], [801, 802, 803])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2136,6 +2136,44 @@ def run_incremental_model(
     }
 
 
+def _fetch_force_l4_batch_ro(
+    backend: PGBackend,
+    model: str,
+    leaves: list[str],
+    after_pid: int,
+    limit: int,
+) -> list[dict[str, Any]] | None:
+    """使用只读单调游标拉取下一批待强制重钻 L4 的问题；无本地 RO 能力时返回 None。"""
+    if not hasattr(backend, "connect_ro"):
+        return None
+    exact = list(leaves)
+    prefixes = [f"{lf}.%" for lf in leaves]
+    try:
+        with backend.connect_ro("aime_cluster_l4_force_ro") as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    p.problem_id, p.component, p.label, p.cluster_code, p.is_edge,
+                    p.scope, p.turn_index, p.problem_index,
+                    o.attr_offset, o.attr_len, pf.rel_path AS attr_rel,
+                    i.session_id
+                FROM public.eval_problems p
+                JOIN public.eval_outputs o ON o.output_id = p.output_id AND o.is_latest = TRUE
+                JOIN public.eval_inputs i ON i.input_id = p.input_id AND NOT i.is_deleted
+                LEFT JOIN public.pack_files pf ON pf.file_id = o.attr_file_id
+                WHERE p.model = %s
+                  AND p.problem_id > %s
+                  AND (p.cluster_code = ANY(%s) OR p.cluster_code LIKE ANY(%s))
+                ORDER BY p.problem_id ASC
+                LIMIT %s
+                """,
+                (model, int(after_pid), exact, prefixes, int(limit)),
+            ).fetchall()
+    except Exception:
+        return None
+    return [dict(r) for r in rows]
+
+
 def run_backfill_l4_model(
     backend: PGBackend,
     model: str,
@@ -2153,7 +2191,7 @@ def run_backfill_l4_model(
     l4_runner=run_l4_subprocess,
     gateway_checker=CL.healthy_gateways,
 ) -> dict[str, Any]:
-    """全 HTTP 租约驱动的 L4 补钻：POST /clusters/claim(mode=l4) → l4_apply.py → /clusters/bind。"""
+    """L4 补钻与强制重钻（增量走 HTTP 租约，force=True 优先单调 RO 游标防死循环并去重兜底）。"""
     wid = worker_id or default_worker_id()
     print(f"\n=== {model} (Data Core HTTP backfill-l4: {','.join(leaves)}, worker={wid}) ===")
     if dry_run:
@@ -2173,25 +2211,58 @@ def run_backfill_l4_model(
     max_total = int(limit) if limit and limit > 0 else 0
     per_claim = max(1, min(int(claim_batch_size), 2000))
     gw_verified = False
+    after_pid = 0
+    seen_pids: set[int] = set()
 
     while True:
         if max_total > 0 and total_candidates >= max_total:
             break
         want = min(per_claim, max_total - total_candidates) if max_total > 0 else per_claim
-        rows = backend.claim_clusters(
-            model,
-            worker_id=wid,
-            mode="l4",
-            l3_leaves=leaves,
-            force_l4=force,
-            limit=want,
-            lease_seconds=lease_seconds,
-            include_payload=include_payload,
-        )
-        if not rows:
-            break
+        ro_cursor_mode = False
+        rows: list[dict[str, Any]]
+        if force:
+            ro_rows = _fetch_force_l4_batch_ro(backend, model, leaves, after_pid, want)
+            if ro_rows is not None:
+                ro_cursor_mode = True
+                rows = ro_rows
+                if not rows:
+                    break
+                after_pid = max(int(r["problem_id"]) for r in rows)
+                raw_len = len(rows)
+            else:
+                raw_rows = backend.claim_clusters(
+                    model,
+                    worker_id=wid,
+                    mode="l4",
+                    l3_leaves=leaves,
+                    force_l4=True,
+                    limit=want,
+                    lease_seconds=lease_seconds,
+                    include_payload=include_payload,
+                )
+                raw_len = len(raw_rows)
+                rows = [r for r in raw_rows if int(r["problem_id"]) not in seen_pids]
+                if not rows:
+                    break
+        else:
+            raw_rows = backend.claim_clusters(
+                model,
+                worker_id=wid,
+                mode="l4",
+                l3_leaves=leaves,
+                force_l4=False,
+                limit=want,
+                lease_seconds=lease_seconds,
+                include_payload=include_payload,
+            )
+            raw_len = len(raw_rows)
+            rows = raw_rows
+            if not rows:
+                break
+
+        seen_pids.update(int(r["problem_id"]) for r in rows)
         total_candidates += len(rows)
-        in_flight = {int(r["problem_id"]) for r in rows}
+        in_flight = set() if ro_cursor_mode else {int(r["problem_id"]) for r in rows}
 
         try:
             if not gw_verified:
@@ -2240,7 +2311,7 @@ def run_backfill_l4_model(
                         + "\n"
                     )
 
-            print(f"  待补钻 L4 条目：{len(valid_pids)} 条")
+            print(f"  待补钻 L4 条目：{len(valid_pids)} 条" + (f"（after_pid={after_pid}）" if ro_cursor_mode else ""))
             l4_runner(work_dir, ",".join(leaves), concurrency, force=force)
             overlay = collect_l4_overlay(work_dir, valid_pids, valid_l4)
             unfit_map = collect_l4_unfit(work_dir, valid_pids, valid_l4)
@@ -2272,7 +2343,7 @@ def run_backfill_l4_model(
                     {
                         "problem_id": pid,
                         "cluster_code": code,
-                        "is_edge": bool(edge_old.get(pid, False) or l4_edge),
+                        "is_edge": bool(l4_edge) if force else bool(edge_old.get(pid, False) or l4_edge),
                         "tags": leaf_tags.get(".".join(code.split(".")[:3]), []),
                     }
                     for pid, (code, l4_edge) in sorted(overlay.items())
@@ -2297,7 +2368,7 @@ def run_backfill_l4_model(
                 print(f"  WARN {len(unmatched)} 条未产出 4 段路径，已上报 clusters/fail", file=sys.stderr)
 
             shutil.rmtree(work_dir, ignore_errors=True)
-            if len(rows) < want:
+            if raw_len < want:
                 break
         except BaseException as exc:  # noqa: BLE001
             _release_in_flight(backend, wid, in_flight, f"l4 interrupted: {type(exc).__name__}: {exc}")
