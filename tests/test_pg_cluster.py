@@ -728,6 +728,63 @@ class TestPGClusterHTTP(unittest.TestCase):
         self.assertIn("特斯拉毛利率", out)
         self.assertIn("口径错", out)
 
+    def test_incremental_logs_l4_unfit_and_cli_evolve_rollback_parse(self):
+        unfit_log = os.path.join(self.tmp, "unfit.jsonl")
+        runtime_dir = os.path.join(self.tmp, "tax_rt")
+        backend = FakeDataCoreBackend(
+            data_root=self.data_root,
+            pending_rows=[
+                _sample_row(
+                    601,
+                    trace_id="t601",
+                    session_id="sess_601",
+                    problem_index=0,
+                    component="终稿生成轮",
+                    problem_detail={"definition": "d601", "reason": "r601", "label": "权证混用"},
+                )
+            ],
+        )
+
+        def fake_cls(work_dir, concurrency, repair_log):
+            with open(os.path.join(work_dir, "assign", "S9_c001.out.jsonl"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"seq": 601, "path": "S9.M2.1", "edge": False}) + "\n")
+            return 0
+
+        def fake_l4(work_dir, leaves_csv, concurrency, force=False):
+            with open(os.path.join(work_dir, "assign", "zz_l4.out.jsonl"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"seq": 601, "path": "S9.M2.1.1", "edge": True, "unfit": True}) + "\n")
+            return 0
+
+        with mock.patch.dict(os.environ, {"CLUSTER_L4_RUNTIME_DIR": runtime_dir, "CLUSTER_L4_UNFIT_LOG": unfit_log}):
+            res = PG.run_incremental_model(
+                backend,
+                "aime_fast",
+                l4_leaves=["S9.M2.1"],
+                auto_publish_new_leaf=False,
+                classify_runner=fake_cls,
+                l4_runner=fake_l4,
+                gateway_checker=lambda: ["http://gw"],
+            )
+            self.assertEqual(res["rc"], 0)
+            self.assertEqual(res["l4_upgraded"], 1)
+            self.assertTrue(os.path.isfile(unfit_log))
+            recs = [json.loads(l) for l in open(unfit_log, encoding="utf-8") if l.strip()]
+            self.assertEqual(len(recs), 1)
+            self.assertEqual((recs[0]["problem_id"], recs[0]["leaf"], recs[0]["session_id"]), (601, "S9.M2.1", "sess_601"))
+
+            # CLI evolve-l4 / rollback-l4 解析与调度
+            args_ev = PG.build_parser().parse_args(["evolve-l4", "--propose-only", "--mode", "extend", "--only-leaves", "S9.M2.1"])
+            with (
+                mock.patch.object(PG, "_make_backend", return_value=backend),
+                mock.patch("l4_evolve.run_evolve", return_value={"accepted": [], "rejected": []}) as ev_mock,
+            ):
+                self.assertEqual(PG.cmd_evolve_l4(args_ev), 0)
+            self.assertTrue(ev_mock.call_args.kwargs["propose_only"])
+
+            args_rb = PG.build_parser().parse_args(["rollback-l4", "--target", "S5.M4.2"])
+            with mock.patch.object(PG, "_make_backend", return_value=backend):
+                self.assertEqual(PG.cmd_rollback_l4(args_rb), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

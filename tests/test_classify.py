@@ -280,5 +280,46 @@ class ComponentRegistrationTest(unittest.TestCase):
             self.assertEqual((tool_s, stage_s), (skill, "S8"))
 
 
+class MatrixNaPromptAndNormalizeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="test_na_prompt_")
+        self.C = _load_classify(os.path.join(self.tmp, "rep.jsonl"))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_first_round_prompt_injects_na_only_for_stages_with_cells(self):
+        r12, i12, _ = self.C.load_rules("S12")
+        p12 = self.C.build_prompt("S12", "S12_c1", [{"seq": 1, "component": "planner", "label": "l", "definition": "d", "reason": "r"}], r12, i12)
+        self.assertIn("本环节不设叶子的机制", p12)
+        self.assertIn("S12.M4", p12)
+        self.assertIn("S12.M7", p12)
+        self.assertIn("path` 不可为空字符串", p12)
+
+        r9, i9, _ = self.C.load_rules("S9")
+        p9 = self.C.build_prompt("S9", "S9_c1", [{"seq": 1, "component": "synth", "label": "l", "definition": "d", "reason": "r"}], r9, i9)
+        self.assertNotIn("本环节不设叶子的机制", p9)
+
+    def test_repair_prompt_includes_matrix_na(self):
+        r12, _, _ = self.C.load_rules("S12")
+        pr = self.C.build_repair_prompt("S12", "S12_c1", [{"seq": 1, "component": "planner", "label": "l", "definition": "d", "reason": "r"}], {1: "S12.M7.1"}, r12)
+        self.assertIn("不设 `S12.M7`", pr)
+
+    def test_normalize_rows_strips_wrappers_and_case_only_when_valid(self):
+        valid = {"S9.M7.4", "S10.M2.8"}
+        rows = [
+            {"seq": 1, "path": "%s9.m7.4"},
+            {"seq": 2, "path": "`s10.m2.8.1`"},
+            {"seq": 3, "path": "S10.M4.2"},
+            {"seq": 4, "path": ""},
+        ]
+        n = self.C.normalize_rows(rows, valid)
+        self.assertEqual(n, 2)
+        self.assertEqual(rows[0]["path"], "S9.M7.4")
+        self.assertEqual(rows[1]["path"], "S10.M2.8")
+        self.assertEqual(rows[2]["path"], "S10.M4.2")
+        self.assertEqual(rows[3]["path"], "")
+
+
 if __name__ == "__main__":
     unittest.main()

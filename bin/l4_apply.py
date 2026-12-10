@@ -17,6 +17,7 @@ import argparse, concurrent.futures, glob, json, os, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'bin'))
 import classify as CL  # noqa: E402  复用网关调用与并发逻辑
+import l4_registry  # noqa: E402  加载静态+动态 L4 子类
 
 
 def iter_jsonl(p):
@@ -62,7 +63,14 @@ def judge_chunk(gateways, leaf, subs, rows):
     for _ in range(2):
         try:
             resp = CL.call(gateways, prompt)
-            out = [r for r in CL.parse_rows(resp) if 'seq' in r and 'path' in r]
+            out = []
+            for r in CL.parse_rows(resp):
+                if 'seq' not in r or 'path' not in r:
+                    continue
+                r['path'] = str(r['path']).strip().strip('`')
+                if r.get('unfit'):
+                    r['edge'] = True
+                out.append(r)
             got = {r['seq'] for r in out}
             bad = [r for r in out if r['path'] not in subs[0]]
             if got == want and not bad:
@@ -94,10 +102,11 @@ def main():
     ap.add_argument('--size', type=int, default=60)
     ap.add_argument('--min', type=int, default=300, help='叶子最少条数（补跑残留时可调低）')
     ap.add_argument('--force', action='store_true', help='重判已下钻条目（默认保留 zz_l4 里已有的 4 段 path）')
+    ap.add_argument('--unfit-log', default='', help='可选：单独记录 unfit=true 候选样本的 JSONL 路径')
     ap.add_argument('--dry', action='store_true')
     a = ap.parse_args()
 
-    l4 = json.load(open(os.path.join(ROOT, 'taxonomy', 'l4_nodes.json'), encoding='utf-8'))
+    l4 = l4_registry.load_effective_l4()
     leaves = [x.strip() for x in a.leaves.split(',') if x.strip()]
     assign = load_assign(a.run)
     # 只把目标叶子的 items 读进内存：全量 42 万条常驻会吃掉数 GB，容器里没必要。
@@ -154,11 +163,27 @@ def main():
     merged = dict(existing)          # 增量/重跑时保留上一版已下钻的条目，避免 L4 覆盖逐轮衰减
     for r in results:
         merged[r['seq']] = r
+    unfit_records = []
     with open(out_path, 'w', encoding='utf-8') as fh:
         for s in sorted(merged):
             r = merged[s]
-            fh.write(json.dumps({'seq': s, 'path': r['path'], 'edge': bool(r.get('edge'))},
-                                ensure_ascii=False) + '\n')
+            rec = {'seq': s, 'path': r['path'], 'edge': bool(r.get('edge') or r.get('unfit'))}
+            if r.get('unfit'):
+                rec['unfit'] = True
+                it = items.get(s) or {}
+                if it:
+                    unfit_records.append({
+                        'problem_id': s,
+                        'leaf': '.'.join(r['path'].split('.')[:3]),
+                        'assigned_path': r['path'],
+                        'component': it.get('component', ''),
+                        'label': it.get('label', ''),
+                        'definition': it.get('definition', ''),
+                        'reason': it.get('reason', ''),
+                    })
+            fh.write(json.dumps(rec, ensure_ascii=False) + '\n')
+    if a.unfit_log and unfit_records:
+        l4_registry.append_unfit_candidates(unfit_records, path=a.unfit_log)
     covered = len(merged)
     print(f'写入 {out_path}：{covered} 条覆盖（本轮新判 {len({r["seq"] for r in results})} 条）')
 

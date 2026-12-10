@@ -1,8 +1,8 @@
 {
- "version": "4.8.3",
- "taxonomy": "three-axis-v4.1 (12 环节 / 7 机制 / 182 模式 + 42 L4 子类；矩阵 67/84 有叶、17 格登记不适用；引用自检通过)",
+ "version": "4.9.0",
+ "taxonomy": "three-axis-v4.1 (12 环节 / 7 机制 / 182 模式 + 42 基线 L4 子类 + 动态 L4 演化引擎；矩阵 67/84 有叶、17 格登记不适用；182/182 判别器全覆盖)",
  "created": "2026-10-28",
- "updated": "2026-12-07",
+ "updated": "2026-12-10",
  "changes": [
   "1.1.0 增加会话主口径、横切标签、syndrome、comp2l1 显式映射",
   "1.2.0 提示词升级为可判定规格：决策顺序、边界裁决表、真实样例、可执行自检、反模式清单",
@@ -50,7 +50,8 @@
   "4.8.0 AIME 增量/发版全量收口至 Data Core HTTP 租约状态机与跨机鉴权，删除已迁出的 bench_module/ 并清理 AIME 旧文件模式分支：bin/pg_cluster.py 的 L3/L4 拉取改走 POST /clusters/claim（默认 include_payload=true、500 条分批循环、lease=1800s），未登记组件与失败条目显式上报 POST /clusters/fail（unregistered 立即隔离、缺叶 nofit max_attempts=1、瞬时失败 max_attempts=3、中断/阻塞/no-bind 释放 pending）彻底消除 15 分钟毒丸死循环，新增 requeue 子命令封装 POST /clusters/requeue；状态/树/召回查询改走 GET /monitor/summary、/clusters/trees、/query/clusters、/query/traces、/detail 并移除模型名硬编码；树发版保留本地只读流式游标生成 10 件静态交付物并原子切换 current 软链，元数据写库改走 POST /clusters/publish（移除 writers.py 子进程）；抽统一基地址 DATA_CORE_URL（支持 .runtime/pg_endpoint.json 自动发现）与纯密钥 Bearer DATA_CORE_API_TOKEN（.deploy/env.sh 强制 chmod 600）；彻底清理 bin/run_trees.sh、bin/discover_trees.py 等脚本中的 AIME 旧文件模式逻辑，完整保留问财通道",
   "4.8.1 登记线上新组件 watchlist-ops（自选股操作技能，role=skill → S8 能力装载）并在 S8.M4 下新增 S8.M4.2「技能规范契约缺陷」（181→182 叶，标签 口径），专门承接技能文件已完整加载但文档自身规则/示例/枚举遗漏或与随附脚本契约冲突的问题，与 S8.M3.3（加载失败）和 S8.M4.1（正文被截断）严格互斥；不重判历史条目",
   "4.8.2 对齐 cluster_pkg 与主仓核心聚类口径并强化分发防漂移自检：l4.leaves=auto 对齐主仓线上 12 个已验证父叶（42 子类，新增 all 跑 l4_nodes.json 全量）并统一 L4 prompt 输入块格式；adaptive.auto_leaf 默认关闭（保留 auto_component=true）并在缺叶/越界失败时切换主仓重问措辞且落盘 unresolved_<chunk>.json；修复 path_repair 保留合法行时丢弃 uncertain 标记的 Bug；清理 cfg.py 内网默认模型名（统一 gpt-4.1-mini）；ingestor 补齐 session_problem（scope=session）独立去重键兼容；TaxonomyStore 新增可选 sync_builtin_taxonomy 增量合入新版官方组件/叶子/L4；bin/pack_cluster_pkg.py 新增 L4 父叶/配置脱敏/默认开关自检并在打包时自动清理旧版本 dist 产物",
-  "4.8.3 登记线上 3 个新 skill 组件（stock-analysis / ticker-recommender / recommendation-result-enhancement → S8 能力装载）并在 component_patterns.json 新增 bare_script 规则归 S4（解决 scanner_catalog.py 等裸脚本触发毒丸隔离）；修复 bin/classify.py 中 429 响应携带 Retry-After: 1 时覆盖 2/4/8/16/32/60s 指数退避的问题并加入随机抖动；为 bin/l4_apply.py 增加失败分片递归对半拆片以降低 L4 漏钻"
+  "4.8.3 登记线上 3 个新 skill 组件（stock-analysis / ticker-recommender / recommendation-result-enhancement → S8 能力装载）并在 component_patterns.json 新增 bare_script 规则归 S4（解决 scanner_catalog.py 等裸脚本触发毒丸隔离）；修复 bin/classify.py 中 429 响应携带 Retry-After: 1 时覆盖 2/4/8/16/32/60s 指数退避的问题并加入随机抖动；为 bin/l4_apply.py 增加失败分片递归对半拆片以降低 L4 漏钻",
+  "4.9.0 提示词与判别器精准优化 + 零热路径损耗的动态 L4 演化引擎：bin/classify.py 首轮与重问 prompt 注入 matrix_na.json 空位转向说明并安全清洗外包裹符号；taxonomy/discriminators.json 补齐全部 48 个缺失条目达成 182/182 全覆盖，prompts/01_assign.md 增补 S1/S3/S10/S12 高频混淆边界裁决并重导出 INV_S*.md；精简强化 prompts/03_l4_assign.md（先排后选 + 轻量级 unfit 信号）并收紧 S9.M2.1/S9.M2.2 互斥边界（修复 S9.M2.2.3 悬空引用）；新增 bin/l4_registry.py（静态基线 + 运行态 l4_dynamic.json 双层叠加与快照回滚）及 bin/l4_evolve.py + prompts/06_l4_extend.md（支持新大叶自动拆 L4 与已有父叶按 unfit 动态扩子类，四道硬门禁校验 + 每日发版前自动演化 + pg_cluster.py evolve-l4 / rollback-l4）"
  ],
  "quality": {
   "evaluation": "audit 双盲 576 条；两人一致的 529 条为金标",

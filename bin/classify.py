@@ -159,22 +159,31 @@ def parse_rows(resp):
     return rows
 
 
+def _matrix_na_section(l1):
+    na_lines = l1_matrix_na_lines(l1)
+    if not na_lines:
+        return ""
+    return "\n\n## 本环节不设叶子的机制（严禁自造下列机制，按指引改判）\n" + "\n".join(na_lines)
+
+
 def build_prompt(l1, chunk, items, rules, inv):
     body = "\n".join(json.dumps({k: it.get(k, "") for k in ("seq", "component", "label", "definition", "reason")},
                                 ensure_ascii=False) for it in items)
+    na_sec = _matrix_na_section(l1)
     return f"""你是归类员。本批共 {len(items)} 条，都已按 component 分到同一个环节；环节不用你判断。
 
 {rules}
 
 ## 类别清单（path 必须来自这里）
-{inv}
+{inv}{na_sec}
 
 ## 待判定条目（每行一个 JSON）
 {body}
 
 ## 输出要求
 只输出恰好 {len(items)} 行 JSONL，每行一个对象：{{"seq": <原样带回>, "path": "{l1}.M<k>.<j>", "uncertain": <true|false>}}。
-不要解释、不要代码块、不要额外字段。每条都必须有输出，seq 必须与输入一一对应。"""
+- `path` 不可为空字符串，必须逐字来自上面「类别清单」。
+- 不要解释、不要代码块、不要额外字段。每条都必须有输出，seq 必须与输入一一对应。"""
 
 
 class InvalidOutput(RuntimeError):
@@ -187,12 +196,18 @@ class InvalidOutput(RuntimeError):
 
 
 def normalize_rows(rows, valid):
-    """Collapse hallucinated 4-segment paths to their valid 3-segment parent."""
+    """Strip stray wrappers/casing on exact valid IDs and collapse 4-segment paths to parent."""
     n = 0
     for r in rows:
-        p = str(r.get("path", "")).strip().strip("`")
-        if p not in valid and p.count(".") == 3:
-            parent = p.rsplit(".", 1)[0]
+        raw = str(r.get("path", "")).strip().strip("`")
+        cand = raw.strip("%`'\" \t\r\n").upper()
+        p = raw
+        if cand in valid:
+            if cand != raw:
+                n += 1
+            p = cand
+        elif cand.count(".") == 3:
+            parent = cand.rsplit(".", 1)[0]
             if parent in valid:
                 p = parent
                 n += 1
@@ -213,7 +228,23 @@ def valid_rows(rows, items, l1, valid):
 
 
 _INV = {}
+_MATRIX_NA = {}
 _inv_lock = threading.Lock()
+
+
+def l1_matrix_na_lines(l1):
+    """本环节在 matrix_na.json 中「不设叶子 + 应落到哪」的转向说明。"""
+    if not _MATRIX_NA:
+        with _inv_lock:
+            if not _MATRIX_NA:
+                na_path = os.path.join(ROOT, "taxonomy", "matrix_na.json")
+                if os.path.isfile(na_path):
+                    with open(na_path, encoding="utf-8") as fh:
+                        _MATRIX_NA.update(json.load(fh).get("cells") or {})
+    prefix = f"{l1}."
+    items = [(k, v) for k, v in _MATRIX_NA.items() if k.startswith(prefix)]
+    items.sort(key=lambda kv: (int(kv[0].split(".")[1][1:]) if kv[0].count(".") == 1 and kv[0].split(".")[1][1:].isdigit() else 99, kv[0]))
+    return [f"- 不设 `{k}`：{v}" for k, v in items]
 
 
 def l1_menu(l1):
@@ -245,6 +276,8 @@ def build_repair_prompt(l1, chunk, items, rejected, rules):
         counts[p] = counts.get(p, 0) + 1
     why = "\n".join(f"- `{p}`（{n} 条）：不在清单里，{_why_rejected(p, mechs)}"
                     for p, n in sorted(counts.items(), key=lambda kv: -kv[1]))
+    na_lines = l1_matrix_na_lines(l1)
+    na_block = ("\n" + "\n".join(na_lines)) if na_lines else ""
     body = "\n".join(json.dumps({k: it.get(k, "") for k in
                                  ("seq", "component", "label", "definition", "reason")},
                                 ensure_ascii=False) for it in items)
@@ -257,7 +290,7 @@ def build_repair_prompt(l1, chunk, items, rejected, rules):
 
 {why}
 
-本环节（{l1}）只定义了这些机制：{", ".join(mechs)}。{("没有 " + "、".join(missing) + "。") if missing else ""}
+本环节（{l1}）只定义了这些机制：{", ".join(mechs)}。{("没有 " + "、".join(missing) + "。") if missing else ""}{na_block}
 
 ## 本环节的合法叶子（path 只能逐字取自这里）
 | 类别 | 名称 | 机制 |

@@ -45,6 +45,7 @@ if HERE not in sys.path:
 
 import classify as CL  # noqa: E402
 import cluster as C  # noqa: E402
+import l4_registry  # noqa: E402
 
 DATA_CORE_PREFIX = "/api/v1/data-core"
 DEFAULT_PG_CORE_PATH = os.environ.get("PG_DATA_CORE_PATH", "/opt/pg_data_core")
@@ -920,7 +921,24 @@ def collect_l4_overlay(work_dir: str, valid_pids: set[int], valid_l4: set[str]) 
             pid = int(r["seq"])
             path = str(r.get("path") or "")
             if pid in valid_pids and path in valid_l4:
-                out[pid] = (path, bool(r.get("edge", False)))
+                out[pid] = (path, bool(r.get("edge", False) or r.get("unfit", False)))
+    return out
+
+
+def collect_l4_unfit(work_dir: str, valid_pids: set[int], valid_l4: set[str]) -> dict[int, str]:
+    p = os.path.join(work_dir, "assign", "zz_l4.out.jsonl")
+    if not os.path.exists(p):
+        return {}
+    out: dict[int, str] = {}
+    with open(p, encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            r = json.loads(line)
+            pid = int(r["seq"])
+            path = str(r.get("path") or "")
+            if r.get("unfit") and pid in valid_pids and path in valid_l4:
+                out[pid] = path
     return out
 
 
@@ -1760,7 +1778,12 @@ def run_incremental_model(
     valid_l3 = {n["id"] for n in inv["nodes"]}
     valid_l4 = set(l4nodes)
     leaf_tags = C.jload(os.path.join(ROOT, "taxonomy", "leaf_tags.json"), {}) or {}
-    l4_target_set = set(l4_leaves or [])
+    active_l4_leaves = (
+        l4_registry.effective_l4_leaves(l4_leaves, data_root=backend.data_root)
+        if l4_leaves
+        else []
+    )
+    l4_target_set = set(active_l4_leaves)
 
     cur_tree = backend.current_tree_info(model, include_nodes=True)
     tree_id = int(cur_tree["tree_id"]) if cur_tree else None
@@ -1929,14 +1952,35 @@ def run_incremental_model(
             # 4. L4 下钻（仅命中目标父叶的条目）
             l4_hits = [pid for pid, (path, _) in l3_map.items() if path in l4_target_set]
             l4_overlay: dict[int, tuple[str, bool]] = {}
-            if l4_hits and l4_leaves:
+            if l4_hits and active_l4_leaves:
                 print(f"  L4 下钻：命中 {len(l4_hits)} 条 -> 调 l4_apply.py（并发 {concurrency}）")
-                l4_rc = l4_runner(delta_dir, ",".join(l4_leaves), concurrency, force=False)
+                l4_rc = l4_runner(delta_dir, ",".join(active_l4_leaves), concurrency, force=False)
                 if l4_rc != 0:
                     print(f"  WARN l4_apply 返回 rc={l4_rc}，未成功下钻条目暂以 3 段路径回填", file=sys.stderr)
                 l4_overlay = collect_l4_overlay(delta_dir, valid_pids, valid_l4)
                 total_l4_upgraded += len(l4_overlay)
                 print(f"  L4 覆盖：{len(l4_overlay)}/{len(l4_hits)} 条升至 4 段")
+                if not no_bind:
+                    unfit_map = collect_l4_unfit(delta_dir, valid_pids, valid_l4)
+                    if unfit_map:
+                        unfit_recs = []
+                        for upid, upath in sorted(unfit_map.items()):
+                            uit = item_by_pid.get(upid) or {}
+                            unfit_recs.append(
+                                {
+                                    "problem_id": upid,
+                                    "model": model,
+                                    "leaf": ".".join(upath.split(".")[:3]),
+                                    "assigned_path": upath,
+                                    "session_id": uit.get("session_id") or "",
+                                    "component": uit.get("component") or "",
+                                    "label": uit.get("label") or "",
+                                    "definition": uit.get("definition") or "",
+                                    "reason": uit.get("reason") or "",
+                                }
+                            )
+                        l4_registry.append_unfit_candidates(unfit_recs, data_root=backend.data_root)
+                        print(f"  L4 装不下信号：记录 {len(unfit_recs)} 条候选样本至 l4_unfit_candidates.jsonl")
 
             final_assign: dict[int, tuple[str, bool]] = dict(l3_map)
             for pid, (l4_path, l4_edge) in l4_overlay.items():
@@ -2199,6 +2243,29 @@ def run_backfill_l4_model(
             print(f"  待补钻 L4 条目：{len(valid_pids)} 条")
             l4_runner(work_dir, ",".join(leaves), concurrency, force=force)
             overlay = collect_l4_overlay(work_dir, valid_pids, valid_l4)
+            unfit_map = collect_l4_unfit(work_dir, valid_pids, valid_l4)
+            if unfit_map:
+                by_pid = {int(r["problem_id"]): r for r in rows}
+                unfit_recs = []
+                for upid, upath in sorted(unfit_map.items()):
+                    raw_r = by_pid.get(upid) or {}
+                    prob = hydrated.get(upid) or {}
+                    tool, _, _ = C.canon_component(C.clean(raw_r.get("component") or prob.get("component")))
+                    unfit_recs.append(
+                        {
+                            "problem_id": upid,
+                            "model": model,
+                            "leaf": ".".join(upath.split(".")[:3]),
+                            "assigned_path": upath,
+                            "session_id": C.clean(raw_r.get("session_id") or prob.get("session_id")),
+                            "component": tool or C.clean(raw_r.get("component")),
+                            "label": C.clean(raw_r.get("label") or prob.get("label")),
+                            "definition": C.clean(prob.get("definition")),
+                            "reason": C.clean(prob.get("reason")),
+                        }
+                    )
+                l4_registry.append_unfit_candidates(unfit_recs, data_root=backend.data_root)
+                print(f"  L4 装不下信号：记录 {len(unfit_recs)} 条候选样本至 l4_unfit_candidates.jsonl")
 
             if overlay:
                 bindings = [
@@ -2312,6 +2379,31 @@ def cmd_incremental(args: argparse.Namespace) -> int:
         if not models:
             print("未从 Data Core 发现任何模型，跳过")
             return 0
+        if (
+            os.environ.get("CLUSTER_L4_AUTO_EVOLVE", "").strip() == "1"
+            and args.daily_publish_hour >= 0
+            and not args.dry_run
+            and not args.no_bind
+            and now_local().hour >= int(args.daily_publish_hour)
+        ):
+            try:
+                import l4_evolve  # noqa: E402
+
+                st = l4_registry.load_evolve_state(data_root=str(backend.data_root))
+                today = now_local().strftime("%Y-%m-%d")
+                if st.get("last_auto_evolve_day") != today:
+                    print(f"\n=== 动态 L4 每日演化窗口触发 ({today}) ===")
+                    l4_evolve.run_evolve(
+                        backend,
+                        models,
+                        mode="auto",
+                        concurrency=args.concurrency,
+                        backfill_fn=run_backfill_l4_model,
+                        publish_fn=publish_model,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                print(f"  WARN 动态 L4 每日演化异常（不影响常规增量）：{exc}", file=sys.stderr)
+
         l4_leaves = parse_csv_arg(args.l4_leaves)
         worst_rc = 0
         for m in models:
@@ -2470,6 +2562,60 @@ def cmd_recall(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_evolve_l4(args: argparse.Namespace) -> int:
+    import l4_evolve  # noqa: E402
+
+    lock = None if (args.dry_run or args.propose_only) else acquire_lock()
+    if not (args.dry_run or args.propose_only) and lock is None:
+        print("另一批聚类正在运行，本次跳过（锁 runs/.lock）")
+        return 0
+    try:
+        backend = _make_backend(args)
+        models = resolve_models(backend, args.models, args.only)
+        if not models:
+            print("未从 Data Core 发现任何模型，跳过")
+            return 0
+        only_leaves = parse_csv_arg(args.only_leaves) if args.only_leaves else None
+        res = l4_evolve.run_evolve(
+            backend,
+            models,
+            mode=args.mode,
+            only_leaves=only_leaves,
+            propose_only=args.propose_only,
+            dry_run=args.dry_run,
+            max_splits=args.max_splits,
+            min_leaf_size=args.min_leaf_size,
+            concurrency=args.concurrency,
+            backfill_fn=run_backfill_l4_model,
+            publish_fn=publish_model,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    finally:
+        if lock is not None:
+            lock.close()
+
+
+def cmd_rollback_l4(args: argparse.Namespace) -> int:
+    lock = acquire_lock()
+    if lock is None:
+        print("另一批聚类正在运行，本次跳过（锁 runs/.lock）")
+        return 0
+    try:
+        backend = _make_backend(args)
+        removed = l4_registry.rollback_dynamic_l4(args.target, data_root=str(backend.data_root))
+        out: dict[str, Any] = {"target": args.target, "removed": removed, "published": []}
+        if removed and args.publish:
+            models = resolve_models(backend, args.models, args.only)
+            for m in models:
+                publish_model(backend, m, reason=f"l4-rollback:{args.target}")
+                out["published"].append(m)
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+    finally:
+        lock.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="AIME PG 16 + Data Core HTTP 原生聚类流水线")
     ap.add_argument("--data-core-url", default="", help="Data Core 基地址（默认读 DATA_CORE_URL 或 .runtime/pg_endpoint.json）")
@@ -2540,6 +2686,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--limit", type=int, default=5)
     p_rec.add_argument("--full", action="store_true")
     p_rec.set_defaults(fn=cmd_recall)
+
+    p_ev = sub.add_parser("evolve-l4", help="动态 L4 演化：新拆大叶 + 扩充 unfit 子类（四道硬门禁）")
+    p_ev.add_argument("--models", default=os.environ.get("CLUSTER_MODELS", "auto"))
+    p_ev.add_argument("--only", default="")
+    p_ev.add_argument("--only-leaves", default="", help="限定评估的 L3 父叶列表，逗号分隔")
+    p_ev.add_argument("--mode", choices=["auto", "split", "extend"], default="auto")
+    p_ev.add_argument("--propose-only", action="store_true", help="跑完整归纳+四道门禁验证，但不写盘不回填不发版")
+    p_ev.add_argument("--dry-run", action="store_true", help="仅只读统计候选父叶，不调网关")
+    p_ev.add_argument("--max-splits", type=int, default=None)
+    p_ev.add_argument("--min-leaf-size", type=int, default=None)
+    p_ev.add_argument("--concurrency", type=int, default=int(os.environ.get("CLUSTER_CONCURRENCY", "4")))
+    p_ev.set_defaults(fn=cmd_evolve_l4)
+
+    p_rb = sub.add_parser("rollback-l4", help="一键回滚运行态动态 L4 子类（可选立即发版同步 PG）")
+    p_rb.add_argument("--target", required=True, help="4 段子类 ID（如 S5.M4.2.1）或 3 段父叶 ID（如 S5.M4.2）")
+    p_rb.add_argument("--models", default=os.environ.get("CLUSTER_MODELS", "auto"))
+    p_rb.add_argument("--only", default="")
+    p_rb.add_argument("--publish", action="store_true", help="回滚后立即发布新树对齐 PG cluster_nodes")
+    p_rb.set_defaults(fn=cmd_rollback_l4)
 
     return ap
 

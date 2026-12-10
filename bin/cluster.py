@@ -175,7 +175,11 @@ def taxonomy(dir_=None):
     d = dir_ or os.path.join(ROOT, 'taxonomy')
     inv = jload(os.path.join(d, 'inventory.json'))
     tags = jload(os.path.join(d, 'tags.json'), {})
-    l4 = jload(os.path.join(d, 'l4_nodes.json'), {})
+    try:
+        import l4_registry  # noqa: E402
+        l4 = l4_registry.load_effective_l4(base_dir=d)
+    except Exception:
+        l4 = jload(os.path.join(d, 'l4_nodes.json'), {})
     return inv, tags, l4
 
 
