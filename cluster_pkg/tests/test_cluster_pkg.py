@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -1084,6 +1085,36 @@ class ClusterPkgEndToEndTest(unittest.TestCase):
         self.assertEqual(rb2["removed"], ["S1.M1.1.1", "S1.M1.1.2"])
         self.assertEqual(rb2["downgraded_items"], 20)
         self.assertEqual(rb2["verify"]["errors"], 0)
+
+    def test_pathlike_config_inputs(self):
+        """验证 ClusterConfig.from_source 与 _resolve_path 兼容 os.PathLike 输入。"""
+        from cluster_pkg.cfg import ClusterConfig
+
+        inp = Path(self.tmp) / "p_in.jsonl"
+        inp.write_text('{"trace_id":"p1","session_id":"s1","component":"finquery","label":"x","definition":"d","reason":"r"}\n', encoding="utf-8")
+        tax_d = Path(self.tmp) / "p_tax"
+        tax_d.mkdir(parents=True, exist_ok=True)
+        cfg_file = Path(self.tmp) / "cfg_path.yaml"
+        cfg_file.write_text(
+            f'api:\n  base_url: "http://127.0.0.1:9999"\ntree_dir: "{self.tmp}/p_tree"\ninput: "{inp}"\n',
+            encoding="utf-8",
+        )
+        c1 = ClusterConfig.from_source(cfg_file)
+        self.assertEqual(c1.input_path, os.path.abspath(str(inp)))
+
+        c2 = ClusterConfig.from_source(
+            {
+                "input_path": inp,
+                "output_dir": Path("rel_out"),
+                "tree_dir": Path(self.tmp) / "p_tree2",
+                "taxonomy_dir": tax_d,
+                "dry_run": True,
+            },
+            base_dir=Path(self.tmp),
+        )
+        self.assertEqual(c2.input_path, os.path.abspath(str(inp)))
+        self.assertEqual(c2.output_dir, os.path.abspath(os.path.join(self.tmp, "rel_out")))
+        self.assertEqual(c2.taxonomy_dir, os.path.abspath(str(tax_d)))
 
 
 if __name__ == "__main__":

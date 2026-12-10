@@ -29,29 +29,30 @@ def _now_iso() -> str:
     return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def runtime_dir(data_root: str | None = None) -> Path:
+def runtime_dir(data_root: str | os.PathLike[str] | None = None) -> Path:
     """运行态 L4 目录：CLUSTER_L4_RUNTIME_DIR > <data_root>/taxonomy_runtime > runs/taxonomy_runtime。"""
     explicit = os.environ.get("CLUSTER_L4_RUNTIME_DIR", "").strip()
     if explicit:
         return Path(explicit)
-    dr = (data_root or "").strip() or os.environ.get("AIME_DATA_ROOT", "").strip()
+    raw_dr = os.fspath(data_root) if data_root is not None else ""
+    dr = str(raw_dr).strip() or os.environ.get("AIME_DATA_ROOT", "").strip()
     if dr:
         return Path(dr) / "taxonomy_runtime"
     return Path(ROOT) / "runs" / "taxonomy_runtime"
 
 
-def dynamic_l4_path(data_root: str | None = None) -> Path:
+def dynamic_l4_path(data_root: str | os.PathLike[str] | None = None) -> Path:
     return runtime_dir(data_root) / "l4_dynamic.json"
 
 
-def unfit_log_path(data_root: str | None = None) -> Path:
+def unfit_log_path(data_root: str | os.PathLike[str] | None = None) -> Path:
     explicit = os.environ.get("CLUSTER_L4_UNFIT_LOG", "").strip()
     if explicit:
         return Path(explicit)
     return runtime_dir(data_root) / "l4_unfit_candidates.jsonl"
 
 
-def state_path(data_root: str | None = None) -> Path:
+def state_path(data_root: str | os.PathLike[str] | None = None) -> Path:
     return runtime_dir(data_root) / "l4_evolve_state.json"
 
 
@@ -75,13 +76,13 @@ def _atomic_write_json(path: Path, data: Any) -> Path:
     return path
 
 
-def load_static_l4(base_dir: str | None = None) -> dict[str, dict[str, Any]]:
-    d = Path(base_dir) if base_dir else Path(ROOT) / "taxonomy"
+def load_static_l4(base_dir: str | os.PathLike[str] | None = None) -> dict[str, dict[str, Any]]:
+    d = Path(base_dir) if base_dir is not None else Path(ROOT) / "taxonomy"
     raw = _read_json(d / "l4_nodes.json", {})
     return dict(raw) if isinstance(raw, dict) else {}
 
 
-def load_dynamic_l4(data_root: str | None = None) -> dict[str, dict[str, Any]]:
+def load_dynamic_l4(data_root: str | os.PathLike[str] | None = None) -> dict[str, dict[str, Any]]:
     raw = _read_json(dynamic_l4_path(data_root), {})
     if not isinstance(raw, dict):
         return {}
@@ -93,7 +94,10 @@ def load_dynamic_l4(data_root: str | None = None) -> dict[str, dict[str, Any]]:
     return out
 
 
-def load_effective_l4(base_dir: str | None = None, data_root: str | None = None) -> dict[str, dict[str, Any]]:
+def load_effective_l4(
+    base_dir: str | os.PathLike[str] | None = None,
+    data_root: str | os.PathLike[str] | None = None,
+) -> dict[str, dict[str, Any]]:
     """合并静态基线与运行态动态 L4（基线不可被动态条目覆盖）。"""
     static = load_static_l4(base_dir=base_dir)
     dynamic = load_dynamic_l4(data_root=data_root)
@@ -107,8 +111,8 @@ def load_effective_l4(base_dir: str | None = None, data_root: str | None = None)
 def effective_l4_leaves(
     base_leaves: list[str] | tuple[str, ...],
     *,
-    base_dir: str | None = None,
-    data_root: str | None = None,
+    base_dir: str | os.PathLike[str] | None = None,
+    data_root: str | os.PathLike[str] | None = None,
 ) -> list[str]:
     """合并静态默认 L4 父叶清单与运行态动态开拆出的父叶（要求至少 2 个子类）。"""
     effective = load_effective_l4(base_dir=base_dir, data_root=data_root)
@@ -137,7 +141,7 @@ def effective_l4_leaves(
 def save_dynamic_l4(
     nodes_dict: dict[str, dict[str, Any]],
     *,
-    data_root: str | None = None,
+    data_root: str | os.PathLike[str] | None = None,
     reason: str = "",
 ) -> Path:
     """写快照备份后原子覆盖 l4_dynamic.json。"""
@@ -162,7 +166,7 @@ def save_dynamic_l4(
     return _atomic_write_json(p, payload)
 
 
-def rollback_dynamic_l4(target_id: str, *, data_root: str | None = None) -> list[str]:
+def rollback_dynamic_l4(target_id: str, *, data_root: str | os.PathLike[str] | None = None) -> list[str]:
     """按 4 段子类 ID 或 3 段父叶前缀移除动态 L4 条目并留痕快照。"""
     target = (target_id or "").strip()
     if not target:
@@ -177,7 +181,7 @@ def rollback_dynamic_l4(target_id: str, *, data_root: str | None = None) -> list
     return removed
 
 
-def load_evolve_state(data_root: str | None = None) -> dict[str, Any]:
+def load_evolve_state(data_root: str | os.PathLike[str] | None = None) -> dict[str, Any]:
     raw = _read_json(state_path(data_root), {})
     if not isinstance(raw, dict):
         raw = {}
@@ -188,19 +192,19 @@ def load_evolve_state(data_root: str | None = None) -> dict[str, Any]:
     return raw
 
 
-def save_evolve_state(state: dict[str, Any], *, data_root: str | None = None) -> Path:
+def save_evolve_state(state: dict[str, Any], *, data_root: str | os.PathLike[str] | None = None) -> Path:
     return _atomic_write_json(state_path(data_root), state)
 
 
 def append_unfit_candidates(
     records: list[dict[str, Any]],
     *,
-    path: str | Path | None = None,
-    data_root: str | None = None,
+    path: str | os.PathLike[str] | None = None,
+    data_root: str | os.PathLike[str] | None = None,
 ) -> int:
     if not records:
         return 0
-    dst = Path(path) if path else unfit_log_path(data_root)
+    dst = Path(path) if path is not None else unfit_log_path(data_root)
     dst.parent.mkdir(parents=True, exist_ok=True)
     ts = _now_iso()
     lines = []
@@ -215,11 +219,11 @@ def append_unfit_candidates(
 
 def load_unfit_candidates(
     *,
-    path: str | Path | None = None,
-    data_root: str | None = None,
+    path: str | os.PathLike[str] | None = None,
+    data_root: str | os.PathLike[str] | None = None,
     consumed_ids: set[int] | None = None,
 ) -> list[dict[str, Any]]:
-    src = Path(path) if path else unfit_log_path(data_root)
+    src = Path(path) if path is not None else unfit_log_path(data_root)
     if not src.is_file():
         return []
     done = consumed_ids or set()

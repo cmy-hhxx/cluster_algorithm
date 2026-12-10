@@ -7,6 +7,7 @@ import datetime
 import io
 import json
 import os
+from pathlib import Path
 import shutil
 import sys
 import tempfile
@@ -35,7 +36,7 @@ class FakeDataCoreBackend:
         models=None,
     ):
         self.base_url = "http://127.0.0.1:5003"
-        self.data_root = data_root
+        self.data_root = Path(data_root)
         self.blobs = dict(blobs or {})
         self.bound_rows = list(bound_rows or [])
         self.trees = list(trees or [])

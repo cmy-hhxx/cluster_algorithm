@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import shutil
 import sys
 import tempfile
@@ -79,8 +80,24 @@ class L4RegistryAndEvolveTest(unittest.TestCase):
                 {"problem_id": 11, "leaf": "S9.M2.1", "session_id": "s2", "definition": "d11"},
             ]
         )
-        got = l4_registry.load_unfit_candidates(consumed_ids={10})
-        self.assertEqual([r["problem_id"] for r in got], [11])
+        rb2 = l4_registry.load_unfit_candidates(consumed_ids={10})
+        self.assertEqual([r["problem_id"] for r in rb2], [11])
+
+    def test_registry_accepts_pathlike_data_root(self):
+        old = os.environ.pop("CLUSTER_L4_RUNTIME_DIR", None)
+        try:
+            p_root = Path(self.tmp) / "aime_root"
+            self.assertEqual(l4_registry.runtime_dir(p_root), p_root / "taxonomy_runtime")
+            self.assertEqual(l4_registry.effective_l4_leaves(["S9.M2.1"], data_root=p_root), ["S9.M2.1"])
+            n = l4_registry.append_unfit_candidates(
+                [{"problem_id": 99, "leaf": "S9.M2.1", "session_id": "s99"}],
+                data_root=p_root,
+            )
+            self.assertEqual(n, 1)
+            self.assertTrue((p_root / "taxonomy_runtime" / "l4_unfit_candidates.jsonl").is_file())
+        finally:
+            if old is not None:
+                os.environ["CLUSTER_L4_RUNTIME_DIR"] = old
 
     def test_gate2_lint_and_jaccard_dedup(self):
         ok, _, _ = l4_evolve.validate_candidate_children(

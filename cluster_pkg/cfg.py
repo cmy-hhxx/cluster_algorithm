@@ -7,16 +7,18 @@ from typing import Any, Dict, List, Optional, Union
 from .yaml_lite import expand_env, load_config_file
 
 
-def _resolve_path(val: Optional[str], base_dir: str) -> str:
-    if not val:
+def _resolve_path(val: Optional[Union[str, os.PathLike]], base_dir: Union[str, os.PathLike]) -> str:
+    if val is None or val == "":
         return ""
-    s = str(val).strip()
+    raw = os.fspath(val) if isinstance(val, os.PathLike) else str(val)
+    s = raw.strip()
     if not s:
         return ""
     s = os.path.expanduser(s)
+    bdir = os.fspath(base_dir)
     if os.path.isabs(s):
         return os.path.abspath(s)
-    return os.path.abspath(os.path.join(base_dir, s))
+    return os.path.abspath(os.path.join(bdir, s))
 
 
 def _as_endpoints(raw: Any) -> List[str]:
@@ -92,17 +94,22 @@ class ClusterConfig:
     l4: L4Config = field(default_factory=L4Config)
 
     @classmethod
-    def from_source(cls, src: Union[str, Dict[str, Any], "ClusterConfig"], base_dir: Optional[str] = None) -> "ClusterConfig":
+    def from_source(
+        cls,
+        src: Union[str, os.PathLike, Dict[str, Any], "ClusterConfig"],
+        base_dir: Optional[Union[str, os.PathLike]] = None,
+    ) -> "ClusterConfig":
         if isinstance(src, ClusterConfig):
             return src
-        if isinstance(src, str):
-            cfg_path = os.path.abspath(os.path.expanduser(src))
+        bdir_override = os.fspath(base_dir) if base_dir is not None else None
+        if isinstance(src, (str, os.PathLike)):
+            cfg_path = os.path.abspath(os.path.expanduser(os.fspath(src)))
             if not os.path.isfile(cfg_path):
                 raise FileNotFoundError(f"配置文件不存在: {cfg_path}")
-            bdir = base_dir or os.path.dirname(cfg_path)
+            bdir = bdir_override or os.path.dirname(cfg_path)
             raw = load_config_file(cfg_path)
         elif isinstance(src, dict):
-            bdir = base_dir or os.getcwd()
+            bdir = bdir_override or os.getcwd()
             raw = expand_env(src)
         else:
             raise TypeError(f"不支持的配置类型: {type(src)!r}")
