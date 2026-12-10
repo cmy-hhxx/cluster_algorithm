@@ -964,6 +964,30 @@ class ClusterPkgEndToEndTest(unittest.TestCase):
         self.assertFalse(ok_bad)
         self.assertIn("禁用模糊词", msg_bad)
 
+        ok_imp, msg_imp, _ = validate_candidate_children(
+            "S5.M4.1",
+            [
+                {"id": "S5.M4.1.1", "name": "修正实体错配", "plain": "p1", "definition": "d1", "include": "i1", "exclude": "不收 S5.M4.1.2"},
+                {"id": "S5.M4.1.2", "name": "通用首页顶替", "plain": "p2", "definition": "d2", "include": "i2", "exclude": "不收 S5.M4.1.1"},
+            ],
+            mode="split",
+        )
+        self.assertFalse(ok_imp)
+        self.assertIn("整改动词", msg_imp)
+
+        ok_sib, msg_sib, _ = validate_candidate_children(
+            "S5.M4.1",
+            [
+                {"id": "S5.M4.1.1", "name": "他公司页面误召", "plain": "p1", "definition": "d1", "include": "i1", "exclude": "不收 S5.M4.1.2"},
+                {"id": "S5.M4.1.2", "name": "搜回过期页面", "plain": "p2", "definition": "网页过期", "include": "i2", "exclude": "不收 S5.M4.1.1"},
+            ],
+            mode="split",
+            parent_meta={"id": "S5.M4.1", "name": "搜回错误对象", "definition": "抓取实体不符"},
+            sibling_l3_nodes=[{"id": "S5.M4.2", "name": "搜回过期页面", "definition": "网页日期过期"}],
+        )
+        self.assertFalse(ok_sib)
+        self.assertIn("S5.M4.2", msg_sib)
+
         # 2) 构建一棵含 22 条 S1.M1.1 + 12 条 S9.M6.4 的本地独立树（mock 归类直出 S1.M1.1 / S9.M6.4.1）
         tree_dir = os.path.join(self.tmp, "evolve_tree")
         records = [

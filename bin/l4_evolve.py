@@ -28,6 +28,11 @@ import l4_apply  # noqa: E402
 import l4_registry  # noqa: E402
 
 VAGUE_WORDS = ("其他", "杂项", "未知", "miscellaneous", "其它")
+IMPERATIVE_PREFIXES = (
+    "修正", "修复", "补齐", "补上", "核对", "校验", "校正", "区分", "对齐",
+    "加强", "优化", "完善", "避免", "杜绝", "禁止", "收住", "忠实", "改取",
+    "确保", "提升", "改善", "规范", "排查",
+)
 _SIBLING_REF_RE = re.compile(r"\b(S\d+\.M[1-7]\.\d+\.\d+)\b")
 
 
@@ -134,8 +139,10 @@ def validate_candidate_children(
     existing_children: dict[str, dict[str, Any]] | None = None,
     mode: str = "split",
     max_children: int = 6,
+    parent_meta: dict[str, Any] | None = None,
+    sibling_l3_nodes: list[dict[str, Any]] | None = None,
 ) -> tuple[bool, str, dict[str, dict[str, Any]]]:
-    """门禁 2：校验候选子类 ID、必填字段、禁用词、兄弟互斥 exclude 与 bigram Jaccard 去重。"""
+    """门禁 2：校验候选子类 ID、现象命名（禁祈使动词）、兄弟互斥 exclude、跨叶防重叠与 bigram Jaccard 去重。"""
     existing = dict(existing_children or {})
     if not isinstance(candidates, list) or not candidates:
         return False, "候选子类为空", {}
@@ -162,6 +169,10 @@ def validate_candidate_children(
         # 允许模型按顺序给出但略过空字段时仍严格校验 ID 对齐
         return False, f"子类 ID 必须严格为 {expected_ids}，实际为 {sorted(cand_ids)}", {}
 
+    p_name = str((parent_meta or {}).get("name") or "").strip()
+    p_def = str((parent_meta or {}).get("definition") or "").strip()
+    sib_l3 = [s for s in (sibling_l3_nodes or []) if str(s.get("id") or "") != leaf]
+
     all_sibling_ids = set(existing) | cand_ids
     for c in candidates:
         cid = str(c.get("id") or "").strip()
@@ -178,6 +189,23 @@ def validate_candidate_children(
         for vw in VAGUE_WORDS:
             if vw in name.lower():
                 return False, f"{cid}: name 含禁用模糊词 {vw!r}", {}
+        if name.startswith(IMPERATIVE_PREFIXES):
+            return False, f"{cid}: name 不得以整改动词开头（应描述失效现象）: {name}", {}
+        if p_name and name == p_name:
+            return False, f"{cid}: name 与父叶 {leaf} 重复: {name}", {}
+        if p_name or p_def:
+            p_sim = bigram_jaccard(name + defn, p_name + p_def)
+            if p_sim >= 0.55:
+                return False, f"{cid}: 与父叶 {leaf} 语义套壳重叠（bigram Jaccard={p_sim:.2f} >= 0.55）", {}
+        for sib in sib_l3:
+            s_id = str(sib.get("id") or "").strip()
+            s_name = str(sib.get("name") or "").strip()
+            s_def = str(sib.get("definition") or "").strip()
+            if s_name and name == s_name:
+                return False, f"{cid}: name 与同环节兄弟 L3 叶子 {s_id} 重复: {name}", {}
+            s_sim = bigram_jaccard(name + defn, s_name + s_def)
+            if s_sim >= 0.55:
+                return False, f"{cid}: 侵占同环节兄弟 L3 叶子 {s_id}（{s_name}，Jaccard={s_sim:.2f} >= 0.55）", {}
         if "其他" in exc or "其它" in exc:
             return False, f"{cid}: exclude 禁止使用「其他」兜底", {}
 
@@ -368,12 +396,22 @@ def fetch_parent_control_samples(backend: Any, models: list[str], existing_ids: 
 
 
 # ---------------------------------------------------------------- Induction Prompts
+def _format_sibling_l3_block(sibling_l3_nodes: list[dict[str, Any]] | None) -> str:
+    if not sibling_l3_nodes:
+        return ""
+    lines = ["## 同环节其他兄弟 L3 叶子（严禁把下列已独立建叶的失效拆进本父叶）"]
+    for s in sorted(sibling_l3_nodes, key=lambda x: str(x.get("id") or "")):
+        lines.append(f"- `{s.get('id', '')}` {s.get('name', '')}：{str(s.get('definition') or '')[:70]}")
+    return "\n".join(lines) + "\n\n"
+
+
 def _build_split_induct_prompt(
     leaf: str,
     leaf_meta: dict[str, Any],
     samples: list[dict[str, Any]],
     *,
     total_count: int | None = None,
+    sibling_l3_nodes: list[dict[str, Any]] | None = None,
 ) -> str:
     tmpl = open(os.path.join(ROOT, "prompts", "02_l4_induct.md"), encoding="utf-8").read()
     base = tmpl.replace("{{ROOT}}", ROOT).replace("{{RUN}}", "runtime").replace("{{LEAF}}", leaf)
@@ -395,6 +433,7 @@ def _build_split_induct_prompt(
         if total_count is not None
         else ""
     )
+    sib_block = _format_sibling_l3_block(sibling_l3_nodes)
     return (
         f"{base}\n\n"
         f"## 当前父叶 `{leaf}` 现状\n"
@@ -403,6 +442,7 @@ def _build_split_induct_prompt(
         f"- 定义：{leaf_meta.get('definition', '')}\n"
         f"- include：{leaf_meta.get('include', '')}\n"
         f"- exclude：{leaf_meta.get('exclude', '')}\n\n"
+        f"{sib_block}"
         f"## 抽样条目（{min(len(samples), 80)} 条代表样本）\n```jsonl\n{sample_lines}\n```\n\n"
         f"只输出合法 JSON 对象（见 §5），不要额外文字或解释。"
     )
@@ -414,6 +454,8 @@ def _build_extend_induct_prompt(
     existing: dict[str, dict[str, Any]],
     next_idx: int,
     unfit_rows: list[dict[str, Any]],
+    *,
+    sibling_l3_nodes: list[dict[str, Any]] | None = None,
 ) -> str:
     tmpl = open(os.path.join(ROOT, "prompts", "06_l4_extend.md"), encoding="utf-8").read()
     _, existing_table = format_subs_table(leaf, existing)
@@ -431,6 +473,7 @@ def _build_extend_induct_prompt(
         )
         for r in unfit_rows[:60]
     )
+    sib_block = _format_sibling_l3_block(sibling_l3_nodes).rstrip("\n")
     return (
         tmpl.replace("{{LEAF}}", leaf)
         .replace("{{NEXT_IDX}}", str(next_idx))
@@ -438,6 +481,7 @@ def _build_extend_induct_prompt(
         .replace("{{UNFIT_SESSIONS}}", str(len(sessions) or 1))
         .replace("{{PARENT_DEF}}", str(leaf_meta.get("definition") or ""))
         .replace("{{EXISTING_TABLE}}", "| 子类 | 名称 | 定义 | include | exclude |\n|---|---|---|---|---|\n" + existing_table)
+        .replace("{{SIBLINGS_BLOCK}}", sib_block)
         .replace("{{SAMPLES}}", f"```jsonl\n{sample_lines}\n```")
     )
 
@@ -469,13 +513,13 @@ def verify_trial_split(
         return False, f"试判 edge 率过高：{edge_rate:.1%} > {max_trial_edge:.0%}", {"edge_rate": edge_rate}
     counts = collections.Counter(str(r["path"]) for r in out)
     max_share = max(counts.values()) / len(out)
-    if max_share > 0.85:
-        return False, f"存在垄断子类（max_share={max_share:.1%} > 85%）", {"counts": dict(counts)}
+    if max_share > 0.75:
+        return False, f"存在垄断子类（max_share={max_share:.1%} > 75%）", {"counts": dict(counts)}
     if len(trial_rows) >= 20:
         for cid in cand_nodes:
             share = counts.get(cid, 0) / len(out)
-            if share < 0.05:
-                return False, f"存在长尾空洞子类 {cid}（share={share:.1%} < 5%）", {"counts": dict(counts)}
+            if share < 0.08:
+                return False, f"存在长尾空洞子类 {cid}（share={share:.1%} < 8%）", {"counts": dict(counts)}
     return True, "ok", {"trial_n": len(out), "edge_rate": edge_rate, "counts": dict(counts)}
 
 
@@ -659,9 +703,10 @@ def run_evolve(
     # ---- Scenario B: Extend existing L4 parents
     for lf, urows in extend_candidates:
         existing = by_parent[lf]
+        sib_l3 = [n for n in inv_nodes.values() if n["l1"] == lf.split(".")[0] and n["id"] != lf]
         max_idx = max((int(k.rsplit(".", 1)[-1]) for k in existing if k.rsplit(".", 1)[-1].isdigit()), default=len(existing))
         next_idx = max_idx + 1
-        prompt = _build_extend_induct_prompt(lf, inv_nodes[lf], existing, next_idx, urows)
+        prompt = _build_extend_induct_prompt(lf, inv_nodes[lf], existing, next_idx, urows, sibling_l3_nodes=sib_l3)
         plan = _extract_json_obj(llm_call(gateways, prompt))
         if not plan or not plan.get("extendable"):
             reason = (plan or {}).get("reason") or "模型判定暂不值得扩类"
@@ -669,7 +714,13 @@ def run_evolve(
             summary["rejected"].append({"mode": "extend", "leaf": lf, "reason": reason})
             continue
         ok_lint, msg_lint, cand_nodes = validate_candidate_children(
-            lf, plan.get("children") or [], existing_children=existing, mode="extend", max_children=cfg["max_children"]
+            lf,
+            plan.get("children") or [],
+            existing_children=existing,
+            mode="extend",
+            max_children=cfg["max_children"],
+            parent_meta=inv_nodes[lf],
+            sibling_l3_nodes=sib_l3,
         )
         if not ok_lint:
             _set_cooldown(state, f"extend:{lf}", cfg["cooldown_days"], f"lint:{msg_lint}", now_dt)
@@ -710,7 +761,8 @@ def run_evolve(
         if len(samples) < 20:
             summary["rejected"].append({"mode": "split", "leaf": lf, "reason": f"样本拉取不足({len(samples)})"})
             continue
-        prompt = _build_split_induct_prompt(lf, inv_nodes[lf], samples, total_count=cnt)
+        sib_l3 = [n for n in inv_nodes.values() if n["l1"] == lf.split(".")[0] and n["id"] != lf]
+        prompt = _build_split_induct_prompt(lf, inv_nodes[lf], samples, total_count=cnt, sibling_l3_nodes=sib_l3)
         plan = _extract_json_obj(llm_call(gateways, prompt))
         if not plan or not plan.get("splittable"):
             reason = (plan or {}).get("reason") or "模型判定不值得拆"
@@ -718,7 +770,7 @@ def run_evolve(
             summary["rejected"].append({"mode": "split", "leaf": lf, "reason": reason})
             continue
         ok_lint, msg_lint, cand_nodes = validate_candidate_children(
-            lf, plan.get("children") or [], mode="split"
+            lf, plan.get("children") or [], mode="split", parent_meta=inv_nodes[lf], sibling_l3_nodes=sib_l3
         )
         if not ok_lint:
             _set_cooldown(state, f"split:{lf}", cfg["cooldown_days"], f"lint:{msg_lint}", now_dt)

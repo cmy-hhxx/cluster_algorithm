@@ -135,6 +135,32 @@ class L4RegistryAndEvolveTest(unittest.TestCase):
         self.assertFalse(ok_dup)
         self.assertIn("Jaccard", msg_dup)
 
+        # 整改祈使动词开头拒收
+        ok_imp, msg_imp, _ = l4_evolve.validate_candidate_children(
+            "S5.M4.1",
+            [
+                {"id": "S5.M4.1.1", "name": "修正实体错配", "plain": "p1", "definition": "查询目标没出现在回执中", "include": "i1", "exclude": "→ S5.M4.1.2"},
+                {"id": "S5.M4.1.2", "name": "通用首页顶替", "plain": "p2", "definition": "只抓回站点首页导航页", "include": "i2", "exclude": "→ S5.M4.1.1"},
+            ],
+            mode="split",
+        )
+        self.assertFalse(ok_imp)
+        self.assertIn("整改动词", msg_imp)
+
+        # 侵占同环节兄弟 L3 叶子拒收
+        ok_sib, msg_sib, _ = l4_evolve.validate_candidate_children(
+            "S5.M4.1",
+            [
+                {"id": "S5.M4.1.1", "name": "他公司页面误召", "plain": "p1", "definition": "抓成别的上市公司的条目内容", "include": "i1", "exclude": "→ S5.M4.1.2"},
+                {"id": "S5.M4.1.2", "name": "搜回过期页面", "plain": "p2", "definition": "抓取到的网页时间远早于目标期", "include": "i2", "exclude": "→ S5.M4.1.1"},
+            ],
+            mode="split",
+            parent_meta={"id": "S5.M4.1", "name": "搜回错误对象", "definition": "抓取到的网页与查询主体不符"},
+            sibling_l3_nodes=[{"id": "S5.M4.2", "name": "搜回过期页面", "definition": "网页日期早于目标期"}],
+        )
+        self.assertFalse(ok_sib)
+        self.assertIn("S5.M4.2", msg_sib)
+
     def test_gate3_trial_gates_reject_bad_edge_or_low_absorb(self):
         samples = [{"seq": i, "component": "web_search", "label": "l", "definition": "d", "reason": "r"} for i in range(1, 25)]
         cands = {
@@ -179,7 +205,7 @@ class L4RegistryAndEvolveTest(unittest.TestCase):
                         "children": [
                             {
                                 "id": "S9.M2.1.4",
-                                "name": "区分权证与衍生凭证",
+                                "name": "权证或结构化票据混用",
                                 "plain": "把权证/CBBC/结构化票据行情当成目标正股输出",
                                 "definition": "将涡轮、牛熊证或结构化票据报价当正股使用",
                                 "include": "回执证券为 warrant/CBBC 而用户问正股",

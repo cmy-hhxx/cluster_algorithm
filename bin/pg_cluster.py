@@ -2596,6 +2596,44 @@ def cmd_evolve_l4(args: argparse.Namespace) -> int:
             lock.close()
 
 
+def _downgrade_removed_l4_bindings(backend: PGBackend, removed: list[str]) -> int:
+    """将 PG 中仍指向被回滚动态 L4 子类的最新有效绑定降级回 3 段父叶。"""
+    if not removed or not hasattr(backend, "connect_ro"):
+        return 0
+    try:
+        with backend.connect_ro("aime_cluster_l4_rollback_ro") as conn:
+            rows = conn.execute(
+                """
+                SELECT p.problem_id, p.cluster_code, p.is_edge
+                FROM public.eval_problems p
+                JOIN public.eval_outputs o ON o.output_id = p.output_id AND o.is_latest = TRUE
+                JOIN public.eval_inputs i ON i.input_id = p.input_id AND NOT i.is_deleted
+                WHERE p.cluster_code = ANY(%s)
+                ORDER BY p.problem_id ASC
+                """,
+                (removed,),
+            ).fetchall()
+    except Exception:
+        rows = []
+    if not rows:
+        return 0
+    leaf_tags = C.jload(os.path.join(ROOT, "taxonomy", "leaf_tags.json"), {}) or {}
+    bindings = []
+    for r in rows:
+        d = dict(r)
+        parent = str(d.get("cluster_code") or "").rsplit(".", 1)[0]
+        bindings.append(
+            {
+                "problem_id": int(d["problem_id"]),
+                "cluster_code": parent,
+                "is_edge": bool(d.get("is_edge")),
+                "tags": leaf_tags.get(parent, []),
+            }
+        )
+    res = backend.bind_clusters(bindings, cluster_version=pipeline_version(), batch_size=500)
+    return int(res.get("updated") or len(bindings))
+
+
 def cmd_rollback_l4(args: argparse.Namespace) -> int:
     lock = acquire_lock()
     if lock is None:
@@ -2603,8 +2641,20 @@ def cmd_rollback_l4(args: argparse.Namespace) -> int:
         return 0
     try:
         backend = _make_backend(args)
-        removed = l4_registry.rollback_dynamic_l4(args.target, data_root=str(backend.data_root))
-        out: dict[str, Any] = {"target": args.target, "removed": removed, "published": []}
+        removed = l4_registry.rollback_dynamic_l4(args.target, data_root=backend.data_root)
+        downgraded = 0
+        if removed:
+            downgraded = _downgrade_removed_l4_bindings(backend, removed)
+            import l4_evolve  # noqa: E402
+
+            state = l4_registry.load_evolve_state(data_root=backend.data_root)
+            now_dt = now_local()
+            cd_days = l4_evolve.default_thresholds()["cooldown_days"]
+            for p_leaf in sorted({c.rsplit(".", 1)[0] for c in removed if c.count(".") == 3}):
+                l4_evolve._set_cooldown(state, f"split:{p_leaf}", cd_days, f"rollback:{args.target}", now_dt)
+                l4_evolve._set_cooldown(state, f"extend:{p_leaf}", cd_days, f"rollback:{args.target}", now_dt)
+            l4_registry.save_evolve_state(state, data_root=backend.data_root)
+        out: dict[str, Any] = {"target": args.target, "removed": removed, "downgraded": downgraded, "published": []}
         if removed and args.publish:
             models = resolve_models(backend, args.models, args.only)
             for m in models:
