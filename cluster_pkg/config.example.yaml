@@ -56,6 +56,6 @@ adaptive:
   min_leaf_items: 1              # 开启 auto_leaf 后触发自适应建叶的最小未归类条数
 
 l4:
-  enabled: true                  # 对高影响父叶自动执行 L4 第四层子类下钻
-  leaves: "auto"                 # "auto" = 主仓线上 12 个已验证父叶（42 子类）；"all" = l4_nodes.json 全量；"" = 关闭；或逗号分隔叶 id
+  enabled: true                  # 对高影响父叶自动执行 L4 第四层子类下钻（auto 会自动纳入动态 L4 演化父叶）
+  leaves: "auto"                 # "auto" = 主仓线上 12 个已验证父叶（42 子类）+ 动态演化父叶；"all" = l4_nodes.json 全量；"" = 关闭；或逗号分隔叶 id
   min_items: 1

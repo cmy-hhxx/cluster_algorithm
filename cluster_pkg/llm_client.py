@@ -10,6 +10,7 @@
 """
 import itertools
 import json
+import random
 import threading
 import time
 import urllib.error
@@ -363,8 +364,9 @@ class ResponsesClient:
                                 continue
 
                     if err_code in (429, 502, 503, 504):
-                        wait = wait_ra or min(60.0, 2.0 * (2 ** attempt))
-                        self.log(f"  端点限流/繁忙 HTTP {err_code}，{wait:.0f}s 后重试（第 {attempt + 1}/{attempts} 轮）")
+                        backoff = min(60.0, 2.0 * (2 ** attempt))
+                        wait = max(wait_ra, backoff) + random.uniform(0.0, 1.5)
+                        self.log(f"  端点限流/繁忙 HTTP {err_code}，{wait:.1f}s 后重试（第 {attempt + 1}/{attempts} 轮）")
                         time.sleep(wait)
                         throttled = True
                         last_err = f"HTTP {err_code}: {err_body}"

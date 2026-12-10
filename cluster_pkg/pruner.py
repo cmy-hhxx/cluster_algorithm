@@ -177,7 +177,7 @@ def prune_tree(
                 font_path=font_path,
             )
 
-            for aux in ("taxonomy_evolution.jsonl", "prune.jsonl"):
+            for aux in ("taxonomy_evolution.jsonl", "prune.jsonl", "l4_unfit_candidates.jsonl", "l4_evolve_state.json"):
                 for cand_dir in (out_dir, src_dir):
                     aux_src = os.path.join(cand_dir, aux)
                     if os.path.isfile(aux_src):

@@ -54,6 +54,13 @@ python /path/to/cluster_pkg/run_cluster.py --prune --tree-dir ./cluster_tree \
   --drop-ids dirty_cases.txt --self-session --reason "剔除上游回滚批次"
 ```
 
+动态 L4 演化与一键回滚（v4.9.0 新增，自动新拆大叶与扩充 `unfit` 子类）：
+
+```bash
+python /path/to/cluster_pkg/run_cluster.py --evolve-l4 -c config.yaml
+python /path/to/cluster_pkg/run_cluster.py --rollback-l4 S5.M4.2 --tree-dir ./cluster_tree
+```
+
 ---
 
 ## 2. 其他项目在 Python 代码中直接引用
@@ -150,7 +157,9 @@ print(result["total_items"], result["created_leaves"])
 | `cluster_matrix.svg` / `.png` | 环节 × 机制交叉热力图（SVG 恒定产出，PNG 在具备 Pillow+字体时同步产出） |
 | `verify.json` / `MANIFEST.json` | 完整性自检报告（必满足 `errors=0`）与产物哈希清单 |
 | `taxonomy/` | 与本棵树绑定的分类法副本（含自适应扩充后的叶子与判定卡） |
-| `taxonomy_evolution.jsonl` | 自适应新增组件与新增叶子的演进审计账本（发生扩充时生成） |
+| `taxonomy_evolution.jsonl` | 自适应新增组件、新增叶子与动态 L4 演化的审计账本 |
+| `l4_unfit_candidates.jsonl` | L4 下钻中标记 `unfit=true` 的装不下候选样本队列（供 `--evolve-l4` 扩类） |
+| `l4_evolve_state.json` | 动态 L4 演化的冷却期与已消费记录状态文件 |
 
 ---
 

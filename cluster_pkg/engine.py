@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """cluster_pkg 主编排引擎：串联锁保护、基线树加载、自适应组件/新叶演进、L4 下钻与原子交付。"""
 import contextlib
+import json
 import os
 import shutil
 import tempfile
@@ -137,12 +138,13 @@ class ClusterEngine:
             client = ResponsesClient(self.cfg.api, logger=self.log)
             client.check_ready()
 
-            # 拷贝已有演进日志（若有）以便追加
+            # 拷贝已有演进日志与运行态 L4 候选/状态（若有）以便追加或保留
             evo_log = os.path.join(staging_dir, "taxonomy_evolution.jsonl")
-            for prev_dir in (out_dir, self.cfg.tree_dir):
-                if prev_dir and os.path.isfile(os.path.join(prev_dir, "taxonomy_evolution.jsonl")):
-                    shutil.copy2(os.path.join(prev_dir, "taxonomy_evolution.jsonl"), evo_log)
-                    break
+            for aux in ("taxonomy_evolution.jsonl", "l4_unfit_candidates.jsonl", "l4_evolve_state.json"):
+                for prev_dir in (out_dir, self.cfg.tree_dir):
+                    if prev_dir and os.path.isfile(os.path.join(prev_dir, aux)):
+                        shutil.copy2(os.path.join(prev_dir, aux), os.path.join(staging_dir, aux))
+                        break
 
             # 4) 未知组件处理（自适应路由登记 vs 严格阻断）
             created_components = []
@@ -217,6 +219,7 @@ class ClusterEngine:
                         "created_components": [],
                         "created_leaves": [],
                         "l4_updated": 0,
+                        "l4_unfit": 0,
                         "api_calls": client.calls,
                         "elapsed_sec": round(time.time() - t0, 2),
                     }
@@ -268,6 +271,7 @@ class ClusterEngine:
             # 8) L4 第四层子类下钻
             items_by_seq = {it["seq"]: it for it in final_items}
             newly_seqs = {it["seq"] for it in todo_items}
+            unfit_records = []
             l4_updated = apply_l4_drilldown(
                 items_by_seq=items_by_seq,
                 assignments=assignments,
@@ -277,7 +281,14 @@ class ClusterEngine:
                 cfg=self.cfg.l4,
                 concurrency=self.cfg.cluster.concurrency,
                 logger=self.log,
+                unfit_out=unfit_records,
             )
+            if unfit_records:
+                unfit_log = os.path.join(staging_dir, "l4_unfit_candidates.jsonl")
+                with open(unfit_log, "a", encoding="utf-8") as fh:
+                    for rec in unfit_records:
+                        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                self.log(f"L4 装不下信号：记录 {len(unfit_records)} 条候选样本至 l4_unfit_candidates.jsonl")
 
             # 9) 聚合、verify 强校验与报告生成（全部在 staging_dir 内完成，校验通过才替换正式目录）
             ver = aggregate_and_deliver(
@@ -312,6 +323,7 @@ class ClusterEngine:
                 "created_components": created_components,
                 "created_leaves": created_leaves,
                 "l4_updated": l4_updated,
+                "l4_unfit": len(unfit_records),
                 "api_calls": client.calls,
                 "verify": ver,
                 "elapsed_sec": elapsed,

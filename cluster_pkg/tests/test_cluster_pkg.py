@@ -9,6 +9,7 @@
 6. 复制 cluster_pkg 到全新外部目录独立运行 `python run_cluster.py -c config.yaml` 与 `import cluster_pkg`
 """
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 import re
@@ -18,6 +19,8 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
+from unittest import mock
 
 THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 PKG_DIR = os.path.dirname(THIS_DIR)
@@ -782,6 +785,305 @@ class ClusterPkgEndToEndTest(unittest.TestCase):
         self.assertIn("watchlist-ops", t_sync.components)
         self.assertIn("S5.M3.9", t_sync.node_map())
         self.assertEqual(t_sync.lint()[0], [])
+
+    def test_sync_builtin_backfills_missing_discriminators(self):
+        """验证 sync_builtin=True 会为既有叶子补齐缺失的 discriminators 判别器。"""
+        old_tree = os.path.join(self.tmp, "old_disc_tree")
+        old_tax = TaxonomyStore.initialize(os.path.join(old_tree, "taxonomy"))
+        sample_id = next(iter(old_tax.disc))
+        old_tax.disc.pop(sample_id)
+        old_tax.save_all()
+
+        t_sync = TaxonomyStore.initialize(
+            os.path.join(self.tmp, "stage_disc_sync"), existing_tree_dir=old_tree, sync_builtin=True
+        )
+        self.assertIn(sample_id, t_sync.disc)
+        self.assertIn(sample_id, t_sync.last_builtin_sync.get("discriminators", []))
+
+    def test_429_exponential_backoff_floor_and_retry_after(self):
+        """验证 429 返回极小 Retry-After 时不被覆盖指数退避，大 Retry-After 仍优先遵循。"""
+        from cluster_pkg.cfg import ApiConfig
+        from cluster_pkg.llm_client import ResponsesClient
+
+        def _run_429(retry_after_val, fail_n):
+            sleeps = []
+            calls = {"n": 0}
+            client = ResponsesClient(
+                ApiConfig(endpoints=["http://127.0.0.1:9/v1"], api_key="sk-test", request_attempts=6),
+                logger=lambda _m: None,
+            )
+
+            def fake_post(_opener, url, _payload, _headers):
+                calls["n"] += 1
+                if calls["n"] <= fail_n:
+                    raise urllib.error.HTTPError(
+                        url, 429, "Too Many Requests", {"Retry-After": retry_after_val}, io.BytesIO(b"rate limit")
+                    )
+                return {"output": []}
+
+            with (
+                mock.patch.object(client, "_post_json", side_effect=fake_post),
+                mock.patch("cluster_pkg.llm_client.time.sleep", side_effect=lambda s: sleeps.append(s)),
+            ):
+                client.complete("hello")
+            return sleeps
+
+        sleeps_small = _run_429("1", 3)
+        self.assertEqual(len(sleeps_small), 3)
+        self.assertGreaterEqual(sleeps_small[0], 2.0)
+        self.assertGreaterEqual(sleeps_small[1], 4.0)
+        self.assertGreaterEqual(sleeps_small[2], 8.0)
+
+        sleeps_large = _run_429("12", 1)
+        self.assertEqual(len(sleeps_large), 1)
+        self.assertGreaterEqual(sleeps_large[0], 12.0)
+
+    def test_matrix_na_prompt_injection_and_normalize_rows(self):
+        """验证首轮/重问 prompt 注入 matrix_na 转向说明，且 normalize_rows 安全清洗包裹与大小写。"""
+        from cluster_pkg.classifier import build_assign_prompt, build_repair_prompt, normalize_rows
+
+        tax = TaxonomyStore.initialize(os.path.join(self.tmp, "tax_na"))
+        r12, i12, _ = tax.load_stage_rules("S12")
+        p12 = build_assign_prompt(
+            "S12",
+            [{"seq": 1, "component": "planner", "label": "l", "definition": "d", "reason": "r"}],
+            r12,
+            i12,
+            na_lines=tax.l1_matrix_na_lines("S12"),
+        )
+        self.assertIn("本环节不设叶子的机制", p12)
+        self.assertIn("S12.M4", p12)
+        self.assertIn("S12.M7", p12)
+        self.assertIn("path` 不可为空字符串", p12)
+
+        r9, i9, _ = tax.load_stage_rules("S9")
+        p9 = build_assign_prompt(
+            "S9",
+            [{"seq": 1, "component": "synth", "label": "l", "definition": "d", "reason": "r"}],
+            r9,
+            i9,
+            na_lines=tax.l1_matrix_na_lines("S9"),
+        )
+        self.assertNotIn("本环节不设叶子的机制", p9)
+
+        pr = build_repair_prompt(
+            "S12",
+            [{"seq": 1, "component": "planner", "label": "l", "definition": "d", "reason": "r"}],
+            {1: "S12.M7.1"},
+            r12,
+            tax,
+            allow_nofit=False,
+        )
+        self.assertIn("不设 `S12.M7`", pr)
+
+        valid = {"S9.M7.4", "S10.M2.8"}
+        rows = [
+            {"seq": 1, "path": "%s9.m7.4"},
+            {"seq": 2, "path": "`s10.m2.8.1`"},
+            {"seq": 3, "path": "S10.M4.2"},
+            {"seq": 4, "path": ""},
+        ]
+        n = normalize_rows(rows, valid)
+        self.assertEqual(n, 2)
+        self.assertEqual(rows[0]["path"], "S9.M7.4")
+        self.assertEqual(rows[1]["path"], "S10.M2.8")
+        self.assertEqual(rows[2]["path"], "S10.M4.2")
+        self.assertEqual(rows[3]["path"], "")
+
+    def test_l4_recursive_halving_partial_salvage_and_unfit_signal(self):
+        """验证 L4 递归拆片到单条抢救部分成功条目，以及 unfit=true 置 edge 并落盘候选队列。"""
+        from cluster_pkg.cfg import L4Config
+        from cluster_pkg.l4_drill import apply_l4_drilldown
+
+        tax = TaxonomyStore.initialize(os.path.join(self.tmp, "tax_l4_salvage"))
+        items_by_seq = {
+            s: {
+                "seq": s,
+                "problem_id": f"p_{s}",
+                "session_id": f"sess_{s}",
+                "component": "finquery",
+                "label": f"L{s}",
+                "definition": "SQL错",
+                "reason": "err",
+            }
+            for s in (1, 2, 3, 4)
+        }
+        assignments = {s: ("S3.M3.2", False) for s in (1, 2, 3, 4)}
+
+        class _StubL4Client:
+            def complete_text(self, prompt):
+                body = prompt.split("## 待归类条目", 1)[-1]
+                seqs = [int(x) for x in re.findall(r'"seq":\s*(\d+)', body)]
+                kept = [s for s in seqs if s != 3]
+                return "\n".join(
+                    json.dumps(
+                        {"seq": s, "path": "S3.M3.2.1", "edge": False, "unfit": (s == 4)},
+                        ensure_ascii=False,
+                    )
+                    for s in kept
+                )
+
+        unfit_out = []
+        updated = apply_l4_drilldown(
+            items_by_seq=items_by_seq,
+            assignments=assignments,
+            newly_classified_seqs=set(items_by_seq),
+            client=_StubL4Client(),
+            tax=tax,
+            cfg=L4Config(enabled=True, leaves="S3.M3.2", min_items=1, chunk_size=10),
+            concurrency=2,
+            logger=lambda _m: None,
+            unfit_out=unfit_out,
+        )
+        self.assertEqual(updated, 3)
+        self.assertEqual(assignments[1], ("S3.M3.2.1", False))
+        self.assertEqual(assignments[2], ("S3.M3.2.1", False))
+        self.assertEqual(assignments[3], ("S3.M3.2", False), "单条毒丸失败，保留 3 段父叶")
+        self.assertEqual(assignments[4], ("S3.M3.2.1", True), "unfit=true 必须强制置 edge=True")
+        self.assertEqual(len(unfit_out), 1)
+        self.assertEqual(unfit_out[0]["leaf"], "S3.M3.2")
+        self.assertEqual(unfit_out[0]["assigned_path"], "S3.M3.2.1")
+
+    def test_dynamic_l4_evolve_split_extend_auto_pickup_and_rollback(self):
+        """验证动态 L4 演化（门禁拒收/split/extend）、auto 自动纳入动态父叶以及 rollback_l4_tree。"""
+        from cluster_pkg import evolve_l4_tree, rollback_l4_tree
+        from cluster_pkg.cfg import L4Config
+        from cluster_pkg.l4_drill import _select_l4_jobs
+        from cluster_pkg.l4_evolve import validate_candidate_children
+
+        # 1) Gate 2 校验：含「其他」禁用词或缺失兄弟引用必须拒绝
+        ok_bad, msg_bad, _ = validate_candidate_children(
+            "S1.M1.1",
+            [
+                {"id": "S1.M1.1.1", "name": "其他兜底", "plain": "p", "definition": "d1", "include": "i1", "exclude": "不收 S1.M1.1.2"},
+                {"id": "S1.M1.1.2", "name": "缺字段", "plain": "p", "definition": "d2", "include": "i2", "exclude": "不收 S1.M1.1.1"},
+            ],
+            mode="split",
+        )
+        self.assertFalse(ok_bad)
+        self.assertIn("禁用模糊词", msg_bad)
+
+        # 2) 构建一棵含 22 条 S1.M1.1 + 12 条 S9.M6.4 的本地独立树（mock 归类直出 S1.M1.1 / S9.M6.4.1）
+        tree_dir = os.path.join(self.tmp, "evolve_tree")
+        records = [
+            {
+                "trace_id": f"t_sp_{i}", "session_id": f"s_sp_{i}", "component": "planner-finquery",
+                "severity": "P1", "label": f"漏召回#{i}", "definition": f"未路由#{i}", "reason": "skip",
+            }
+            for i in range(22)
+        ] + [
+            {
+                "trace_id": f"t_ex_{i}", "session_id": f"s_ex_{i}", "component": "答案合成",
+                "severity": "P1", "label": f"新异常#{i}", "definition": f"图表引用错位#{i}", "reason": "chart",
+            }
+            for i in range(12)
+        ]
+
+        class _InitClient:
+            def complete_text(self, prompt):
+                rows = _MockResponsesServer._extract_input_rows(prompt)
+                if "本次子类清单（只能从这里选" in prompt:
+                    return "\n".join(
+                        json.dumps({"seq": r["seq"], "path": "S9.M6.4.1", "edge": False, "unfit": True})
+                        for r in rows
+                    )
+                if "S1.M1.1" in prompt:
+                    return "\n".join(json.dumps({"seq": r["seq"], "path": "S1.M1.1", "uncertain": False}) for r in rows)
+                return "\n".join(json.dumps({"seq": r["seq"], "path": "S9.M6.4", "uncertain": False}) for r in rows)
+
+        with mock.patch("cluster_pkg.engine.ResponsesClient") as m_cli:
+            inst = m_cli.return_value
+            inst.calls = 1
+            inst.check_ready.return_value = ["http://stub"]
+            inst.complete_text.side_effect = _InitClient().complete_text
+            res_init = run_cluster({
+                "api": {"base_url": "http://stub/v1", "api_key": "sk-test"},
+                "tree_dir": tree_dir,
+                "records": records,
+                "l4": {"enabled": True, "leaves": "S9.M6.4"},
+            })
+        self.assertEqual(res_init["l4_unfit"], 12)
+        self.assertTrue(os.path.isfile(os.path.join(tree_dir, "l4_unfit_candidates.jsonl")))
+
+        class _EvolveClient:
+            def complete_text(self, prompt):
+                if "# 06 L4 增量扩类" in prompt:
+                    return json.dumps({
+                        "leaf": "S9.M6.4",
+                        "extendable": True,
+                        "reason": "图表引用错位独立于已有子类",
+                        "children": [{
+                            "id": "S9.M6.4.3",
+                            "name": "图表引用错位",
+                            "plain": "回答引用的图表与正文结论错位",
+                            "definition": "生成正文引用了与正文无关的图表编号",
+                            "include": "引用图表编号错位",
+                            "exclude": "数据捏造归 `S9.M6.4.1`",
+                        }],
+                    }, ensure_ascii=False)
+                if "# 02 L4 归纳" in prompt:
+                    return json.dumps({
+                        "leaf": "S1.M1.1",
+                        "splittable": True,
+                        "reason": "按动作阶段可拆分",
+                        "children": [
+                            {"id": "S1.M1.1.1", "name": "首轮路由漏判", "plain": "首轮未触发", "definition": "首轮路由遗漏目标工具",
+                             "include": "首轮遗漏", "exclude": "多轮漂移归 `S1.M1.1.2`"},
+                            {"id": "S1.M1.1.2", "name": "追问重路由丢失", "plain": "二轮丢失", "definition": "追问阶段重路由丢失工具",
+                             "include": "二轮丢失", "exclude": "首轮遗漏归 `S1.M1.1.1`"},
+                        ],
+                    }, ensure_ascii=False)
+                rows = _MockResponsesServer._extract_input_rows(prompt)
+                m = re.search(r"只能从这里选 (S\d+\.M[1-7]\.\d+)\.N", prompt)
+                lf = m.group(1) if m else "S1.M1.1"
+                if lf == "S9.M6.4":
+                    out = []
+                    for r in rows:
+                        is_unfit = "图表引用" in (r.get("definition") or "")
+                        out.append(json.dumps({
+                            "seq": r["seq"],
+                            "path": "S9.M6.4.3" if is_unfit else "S9.M6.4.1",
+                            "edge": False,
+                            "unfit": False,
+                        }))
+                    return "\n".join(out)
+                return "\n".join(
+                    json.dumps({"seq": r["seq"], "path": f"{lf}.1" if i % 2 == 0 else f"{lf}.2", "edge": False})
+                    for i, r in enumerate(rows)
+                )
+
+        ev_res = evolve_l4_tree(
+            tree_dir,
+            client=_EvolveClient(),
+            thresholds={"min_split_size": 20, "min_unfit": 10, "min_unfit_sessions": 5, "new_split_backfill": 20},
+            logger=lambda _m: None,
+        )
+        self.assertEqual(len(ev_res["accepted"]), 2)
+        self.assertEqual(ev_res["verify"]["errors"], 0)
+
+        # 验证 l4.leaves="auto" 自动纳入动态新拆父叶 S1.M1.1
+        tax_after = TaxonomyStore(os.path.join(tree_dir, "taxonomy"))
+        self.assertTrue(tax_after.l4_nodes["S1.M1.1.1"].get("dynamic"))
+        self.assertTrue(tax_after.l4_nodes["S9.M6.4.3"].get("dynamic"))
+        jobs_auto = _select_l4_jobs(
+            {1: {"seq": 1, "component": "planner-finquery", "label": "l", "definition": "d", "reason": "r"}},
+            {1: ("S1.M1.1", False)},
+            tax_after,
+            L4Config(enabled=True, leaves="auto", min_items=1),
+        )
+        self.assertEqual([j[0] for j in jobs_auto], ["S1.M1.1"])
+
+        # 验证回滚 S9.M6.4.3（只删动态，不删静态 S9.M6.4.1..2）与回滚 S1.M1.1
+        rb1 = rollback_l4_tree(tree_dir, "S9.M6.4.3", logger=lambda _m: None)
+        self.assertEqual(rb1["removed"], ["S9.M6.4.3"])
+        self.assertEqual(rb1["downgraded_items"], 12)
+        rb_static = rollback_l4_tree(tree_dir, "S9.M6.4.1", logger=lambda _m: None)
+        self.assertEqual(rb_static["status"], "noop", "静态基线 L4 子类绝不可被回滚删除")
+
+        rb2 = rollback_l4_tree(tree_dir, "S1.M1.1", logger=lambda _m: None)
+        self.assertEqual(rb2["removed"], ["S1.M1.1.1", "S1.M1.1.2"])
+        self.assertEqual(rb2["downgraded_items"], 20)
+        self.assertEqual(rb2["verify"]["errors"], 0)
 
 
 if __name__ == "__main__":

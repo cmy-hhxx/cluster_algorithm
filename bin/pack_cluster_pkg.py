@@ -16,8 +16,8 @@ TAX_SRC = os.path.join(ROOT, "taxonomy")
 TAX_DST = os.path.join(PKG_DIR, "builtin_taxonomy")
 PROMPTS_SRC = os.path.join(ROOT, "prompts")
 PROMPTS_DST = os.path.join(PKG_DIR, "prompts")
-SYNC_PROMPTS = ("01_assign.md", "03_l4_assign.md")
-FORBIDDEN_PROMPTS = ("02_l4_induct.md",)
+SYNC_PROMPTS = ("01_assign.md", "02_l4_induct.md", "03_l4_assign.md", "06_l4_extend.md")
+FORBIDDEN_PROMPTS = ()
 
 SKIP_TAR_DIRS = {"__pycache__", ".git", ".pytest_cache", "build", "dist"}
 

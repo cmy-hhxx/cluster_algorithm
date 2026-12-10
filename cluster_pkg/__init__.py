@@ -8,6 +8,7 @@ Python 调用示例：
 """
 from .cfg import AdaptiveConfig, ApiConfig, ClusterConfig, ClusterParams, L4Config
 from .engine import ClusterEngine, __version__, run_cluster
+from .l4_evolve import evolve_l4_tree, rollback_l4_tree
 from .pruner import prune_tree
 from .tax_store import TaxonomyStore
 
@@ -22,4 +23,6 @@ __all__ = [
     "TaxonomyStore",
     "run_cluster",
     "prune_tree",
+    "evolve_l4_tree",
+    "rollback_l4_tree",
 ]

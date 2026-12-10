@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """L4 第四层子类下钻器：对命中 l4_nodes.json 已登记父叶的条目执行细粒度归类。"""
 import concurrent.futures
+import datetime
 import json
 
 from .cfg import L4Config
@@ -66,6 +67,15 @@ def _select_l4_jobs(items_by_seq: dict, assignments: dict, tax: TaxonomyStore, c
     mode_val = cfg.leaves.strip().lower()
     if mode_val == "auto":
         target_leaves = [lf for lf in DEFAULT_L4_LEAVES if lf in parent_set]
+        seen_t = set(target_leaves)
+        for lf in parent_leaves_in_tax:
+            if lf not in seen_t and any(
+                isinstance(tax.l4_nodes.get(k), dict) and tax.l4_nodes[k].get("dynamic")
+                for k in tax.l4_nodes
+                if k.startswith(lf + ".")
+            ):
+                target_leaves.append(lf)
+                seen_t.add(lf)
     elif mode_val == "all":
         target_leaves = parent_leaves_in_tax
     else:
@@ -115,6 +125,8 @@ def _judge_slice(client: ResponsesClient, leaf: str, subs: list, table: str, row
                     continue
                 r["seq"] = seq_int
                 r["path"] = str(r["path"]).strip().strip("`")
+                if r.get("unfit"):
+                    r["edge"] = True
                 out.append(r)
             got_seqs = [r["seq"] for r in out]
             if (
@@ -128,12 +140,19 @@ def _judge_slice(client: ResponsesClient, leaf: str, subs: list, table: str, row
         except Exception as e:
             last_err = str(e)[:120]
 
-    if depth < 2 and len(rows) >= 20:
+    if len(rows) >= 2:
         mid = len(rows) // 2
         logger(f"  {leaf}: L4 分片对半拆片 {len(rows)} -> {mid}+{len(rows) - mid} ({last_err})")
-        left = _judge_slice(client, leaf, subs, table, rows[:mid], logger, depth + 1)
-        right = _judge_slice(client, leaf, subs, table, rows[mid:], logger, depth + 1)
-        return left + right
+        merged_out, sub_errs = [], []
+        for part in (rows[:mid], rows[mid:]):
+            try:
+                merged_out.extend(_judge_slice(client, leaf, subs, table, part, logger, depth + 1))
+            except Exception as err:
+                sub_errs.append(str(err))
+                logger(f"  WARN {leaf} ({len(part)} 条) 拆片失败: {err}")
+        if merged_out:
+            return merged_out
+        raise RuntimeError(f"{leaf}: {'; '.join(sub_errs) or last_err}")
 
     raise RuntimeError(f"{leaf}: {last_err}")
 
@@ -147,6 +166,7 @@ def apply_l4_drilldown(
     cfg: L4Config,
     concurrency: int,
     logger,
+    unfit_out=None,
 ):
     """原地把命中目标父叶的 3 段 path 下钻为 4 段 path（失败分片安全保留原 3 段父叶）。"""
     jobs = _select_l4_jobs(items_by_seq, assignments, tax, cfg)
@@ -167,8 +187,23 @@ def apply_l4_drilldown(
             try:
                 for r in f.result():
                     old_path, old_edge = assignments[r["seq"]]
-                    assignments[r["seq"]] = (r["path"], bool(r.get("edge")) or old_edge)
+                    is_unfit = bool(r.get("unfit"))
+                    assignments[r["seq"]] = (r["path"], bool(r.get("edge")) or is_unfit or old_edge)
                     updated += 1
+                    if is_unfit and unfit_out is not None:
+                        it = items_by_seq.get(r["seq"]) or {}
+                        unfit_out.append({
+                            "at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+                            "seq": r["seq"],
+                            "problem_id": it.get("problem_id") or r["seq"],
+                            "leaf": ".".join(r["path"].split(".")[:3]),
+                            "assigned_path": r["path"],
+                            "session_id": it.get("session_id") or "",
+                            "component": it.get("component") or "",
+                            "label": it.get("label") or "",
+                            "definition": it.get("definition") or "",
+                            "reason": it.get("reason") or "",
+                        })
             except Exception as e:
                 logger(f"  WARN L4 分片未成功 ({leaf}, {len(rows)} 条)，保留 3 段父叶: {e}")
 

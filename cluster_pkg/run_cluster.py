@@ -15,10 +15,11 @@ if _PARENT_DIR not in sys.path:
 
 from cluster_pkg.cfg import ClusterConfig                   # noqa: E402
 from cluster_pkg.engine import ClusterEngine, run_cluster    # noqa: E402
+from cluster_pkg.l4_evolve import evolve_l4_tree, rollback_l4_tree  # noqa: E402
 from cluster_pkg.pruner import prune_tree                    # noqa: E402
 from cluster_pkg.yaml_lite import load_config_file           # noqa: E402
 
-__all__ = ["ClusterConfig", "ClusterEngine", "run_cluster", "prune_tree", "main"]
+__all__ = ["ClusterConfig", "ClusterEngine", "run_cluster", "prune_tree", "evolve_l4_tree", "rollback_l4_tree", "main"]
 
 
 def _cmd_recall(tree_dir: str, node: str, limit: int = 5):
@@ -75,7 +76,44 @@ def main(argv=None) -> int:
     ap.add_argument("--drop-ids", default="", help="配合 --prune 使用：待删除 case_id / trace_id 清单文件（每行一个）")
     ap.add_argument("--self-session", action="store_true", help="配合 --prune 使用：删除 session_id == trace_id 的兜底条目")
     ap.add_argument("--reason", default="", help="配合 --prune 使用：写入 prune.jsonl 的清理原因")
+    ap.add_argument("--evolve-l4", action="store_true", help="动态 L4 演化：新拆大叶 + 扩充 unfit 子类")
+    ap.add_argument("--evolve-mode", choices=["auto", "split", "extend"], default="auto", help="配合 --evolve-l4 使用的演化模式")
+    ap.add_argument("--only-leaves", default="", help="配合 --evolve-l4 使用：限定评估的 L3 父叶列表（逗号分隔）")
+    ap.add_argument("--propose-only", action="store_true", help="配合 --evolve-l4 使用：只校验门禁，不写盘")
+    ap.add_argument("--max-splits", type=int, default=None, help="配合 --evolve-l4 使用：单轮最多新拆父叶数")
+    ap.add_argument("--min-leaf-size", type=int, default=None, help="配合 --evolve-l4 使用：触发 L4 新拆的最小父叶条目数")
+    ap.add_argument("--concurrency", type=int, default=4, help="配合 --evolve-l4 使用的回补并发数（默认 4）")
+    ap.add_argument("--rollback-l4", metavar="TARGET_ID", help="回滚动态 L4 子类（如 S5.M4.2.1 或 S5.M4.2）")
     args = ap.parse_args(argv)
+
+    if args.rollback_l4:
+        tree_dir = _resolve_tree_dir_from_args(args)
+        if not tree_dir:
+            ap.error("--rollback-l4 需要提供 --tree-dir 或包含 tree_dir 的 -c/--config")
+        res = rollback_l4_tree(tree_dir=tree_dir, target_id=args.rollback_l4)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+
+    if args.evolve_l4:
+        tree_dir = _resolve_tree_dir_from_args(args)
+        if not tree_dir:
+            ap.error("--evolve-l4 需要提供 --tree-dir 或包含 tree_dir 的 -c/--config")
+        if not args.dry_run and not args.config:
+            ap.error("--evolve-l4 非 dry-run 模式需要提供 -c/--config 以读取 API 配置")
+        only_leaves = [x.strip() for x in args.only_leaves.split(",") if x.strip()] if args.only_leaves else None
+        res = evolve_l4_tree(
+            tree_dir=tree_dir,
+            api_config=args.config,
+            mode=args.evolve_mode,
+            only_leaves=only_leaves,
+            propose_only=args.propose_only,
+            dry_run=args.dry_run,
+            max_splits=args.max_splits,
+            min_leaf_size=args.min_leaf_size,
+            concurrency=args.concurrency,
+        )
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
 
     if args.prune:
         tree_dir = _resolve_tree_dir_from_args(args)

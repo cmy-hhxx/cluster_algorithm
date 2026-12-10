@@ -119,7 +119,7 @@ class TaxonomyStore:
         b_pats = jload(os.path.join(BUILTIN_TAX_DIR, "component_patterns.json"), {"rules": []})
         b_l4 = jload(os.path.join(BUILTIN_TAX_DIR, "l4_nodes.json"), {})
 
-        added = {"components": [], "patterns": [], "leaves": [], "l4_nodes": []}
+        added = {"components": [], "patterns": [], "leaves": [], "l4_nodes": [], "discriminators": []}
         touched_l1 = set()
         tags_changed = False
 
@@ -178,13 +178,18 @@ class TaxonomyStore:
             newly_added_nodes.append(nid)
             added["leaves"].append(nid)
 
-        for nid in newly_added_nodes:
-            d = b_disc.get(nid)
-            if isinstance(d, dict):
-                d_copy = copy.deepcopy(d)
-                if d_copy.get("near") and d_copy["near"] not in known_ids:
-                    d_copy["near"] = ""
-                self.disc[nid] = d_copy
+        node_l1_by_id = {n["id"]: n["l1"] for n in self.inv["nodes"] if n.get("id") and n.get("l1")}
+        for nid in sorted(known_ids):
+            if nid not in self.disc:
+                d = b_disc.get(nid)
+                if isinstance(d, dict):
+                    d_copy = copy.deepcopy(d)
+                    if d_copy.get("near") and d_copy["near"] not in known_ids:
+                        d_copy["near"] = ""
+                    self.disc[nid] = d_copy
+                    added["discriminators"].append(nid)
+                    if nid in node_l1_by_id:
+                        touched_l1.add(node_l1_by_id[nid])
 
         for k, v in (b_l4 or {}).items():
             if k not in self.l4_nodes:
@@ -351,6 +356,21 @@ class TaxonomyStore:
             inv_md = fh.read()
         valid = {n["id"] for n in self.inv["nodes"] if n["l1"] == l1}
         return rules, inv_md, valid
+
+    def l1_matrix_na_lines(self, l1: str):
+        """本环节在 matrix_na.json 中「不设叶子 + 应落到哪」的转向说明。"""
+        na_cells = (self.matrix_na or {}).get("cells") or {}
+        prefix = f"{l1}."
+        items = [(k, v) for k, v in na_cells.items() if k.startswith(prefix)]
+        items.sort(
+            key=lambda kv: (
+                int(kv[0].split(".")[1][1:])
+                if kv[0].count(".") == 1 and kv[0].split(".")[1][1:].isdigit()
+                else 99,
+                kv[0],
+            )
+        )
+        return [f"- 不设 `{k}`：{v}" for k, v in items]
 
     def l1_menu(self, l1: str):
         nodes = sorted((n for n in self.inv["nodes"] if n["l1"] == l1), key=lambda n: self._id_sort_key(n["id"]))

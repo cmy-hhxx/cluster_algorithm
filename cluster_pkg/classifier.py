@@ -21,24 +21,32 @@ class InvalidClassificationError(RuntimeError):
         self.repair_info = repair_info or {}
 
 
-def build_assign_prompt(l1: str, items, rules: str, inv_md: str) -> str:
+def _matrix_na_section(na_lines) -> str:
+    if not na_lines:
+        return ""
+    return "\n\n## 本环节不设叶子的机制（严禁自造下列机制，按指引改判）\n" + "\n".join(na_lines)
+
+
+def build_assign_prompt(l1: str, items, rules: str, inv_md: str, na_lines=None) -> str:
     body = "\n".join(
         json.dumps({k: it.get(k, "") for k in ("seq", "component", "label", "definition", "reason")}, ensure_ascii=False)
         for it in items
     )
+    na_sec = _matrix_na_section(na_lines)
     return f"""你是归类员。本批共 {len(items)} 条，都已按 component 分到同一个环节；环节不用你判断。
 
 {rules}
 
 ## 类别清单（path 必须来自这里）
-{inv_md}
+{inv_md}{na_sec}
 
 ## 待判定条目（每行一个 JSON）
 {body}
 
 ## 输出要求
 只输出恰好 {len(items)} 行 JSONL，每行一个对象：{{"seq": <原样带回>, "path": "{l1}.M<k>.<j>", "uncertain": <true|false>}}。
-不要解释、不要代码块、不要额外字段。每条都必须有输出，seq 必须与输入一一对应。"""
+- `path` 不可为空字符串，必须逐字来自上面「类别清单」。
+- 不要解释、不要代码块、不要额外字段。每条都必须有输出，seq 必须与输入一一对应。"""
 
 
 def _why_rejected(path: str, mechs):
@@ -56,6 +64,8 @@ def build_repair_prompt(l1: str, items, rejected: dict, rules: str, tax: Taxonom
         f"- `{p}`（{n} 条）：不在清单里，{_why_rejected(p, mechs)}"
         for p, n in counts.most_common()
     )
+    na_lines = tax.l1_matrix_na_lines(l1)
+    na_block = ("\n" + "\n".join(na_lines)) if na_lines else ""
     body = "\n".join(
         json.dumps({k: it.get(k, "") for k in ("seq", "component", "label", "definition", "reason")}, ensure_ascii=False)
         for it in items
@@ -81,7 +91,7 @@ def build_repair_prompt(l1: str, items, rejected: dict, rules: str, tax: Taxonom
 
 {why}
 
-本环节（{l1}）只定义了这些机制：{", ".join(mechs)}。{("没有 " + "、".join(missing) + "。") if missing else ""}
+本环节（{l1}）只定义了这些机制：{", ".join(mechs)}。{("没有 " + "、".join(missing) + "。") if missing else ""}{na_block}
 
 ## 本环节的合法叶子（path 只能逐字取自这里）
 | 类别 | 名称 | 机制 |
@@ -100,11 +110,18 @@ def build_repair_prompt(l1: str, items, rejected: dict, rules: str, tax: Taxonom
 
 
 def normalize_rows(rows, valid):
+    """Strip stray wrappers/casing on exact valid IDs and collapse 4-segment paths to parent."""
     normalized = 0
     for r in rows:
-        p = str(r.get("path", "")).strip().strip("`").strip()
-        if p not in valid and p.count(".") == 3:
-            parent = p.rsplit(".", 1)[0]
+        raw = str(r.get("path", "")).strip().strip("`")
+        cand = raw.strip("%`'\" \t\r\n").upper()
+        p = raw
+        if cand in valid:
+            if cand != raw:
+                normalized += 1
+            p = cand
+        elif cand.count(".") == 3:
+            parent = cand.rsplit(".", 1)[0]
             if parent in valid:
                 p = parent
                 normalized += 1
@@ -235,7 +252,7 @@ class BatchClassifier:
 
     def _classify_slice(self, l1: str, chunk_id: str, items, rules: str, inv_md: str, valid, depth: int = 0):
         """返回 (assigned_rows, nofit_records)。"""
-        prompt = build_assign_prompt(l1, items, rules, inv_md)
+        prompt = build_assign_prompt(l1, items, rules, inv_md, na_lines=self.tax.l1_matrix_na_lines(l1))
         last_err, last_rows, had_invalid = None, [], False
         for attempt in range(self.params.retries):
             try:
