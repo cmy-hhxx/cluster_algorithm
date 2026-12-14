@@ -141,7 +141,7 @@ def check_alignment() -> str:
     if lint_errs:
         errors.append(f"builtin_taxonomy lint 失败: {lint_errs[:3]}")
 
-    # 代码层防漂移自检：L4 默认父叶对齐主仓线上、默认模型脱敏、默认关闭 auto_leaf
+    # 代码层防漂移自检：L4 默认父叶对齐主仓线上与静态基线、默认模型脱敏、默认关闭 auto_leaf
     pkg_l4_set = set(DEFAULT_L4_LEAVES)
     for src_name, prod_leaves in _extract_prod_l4_leaves().items():
         if set(prod_leaves) != pkg_l4_set:
@@ -149,6 +149,14 @@ def check_alignment() -> str:
                 f"cluster_pkg.l4_drill.DEFAULT_L4_LEAVES 与 {src_name} 不一致: "
                 f"pkg_only={sorted(pkg_l4_set - set(prod_leaves))}, prod_only={sorted(set(prod_leaves) - pkg_l4_set)}"
             )
+    with open(os.path.join(TAX_SRC, "l4_nodes.json"), encoding="utf-8") as fh:
+        static_l4_nodes = json.load(fh)
+    static_l4_parents = {k.rsplit(".", 1)[0] for k in static_l4_nodes if k.count(".") == 3}
+    if pkg_l4_set != static_l4_parents:
+        errors.append(
+            f"cluster_pkg.l4_drill.DEFAULT_L4_LEAVES 与 taxonomy/l4_nodes.json 静态父叶不一致: "
+            f"pkg_only={sorted(pkg_l4_set - static_l4_parents)}, static_only={sorted(static_l4_parents - pkg_l4_set)}"
+        )
     default_model = ApiConfig().model
     if "deepseek-v4.1-flash" in default_model:
         errors.append(f"cluster_pkg.cfg.ApiConfig.model 残留内网默认模型名: {default_model!r}")

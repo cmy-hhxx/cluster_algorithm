@@ -56,7 +56,7 @@ CONC=${CONC:-12}
 (( CONC <= 32 )) || { echo "并发上限 32，当前 $CONC" >&2; exit 2; }
 # L4 下钻：默认对已验证的高影响叶子跑；CLUSTER_L4_LEAVES= 可关闭。
 # 增量每轮都要跑，否则新条目永远停在 3 段，L4 占比会逐轮衰减。
-L4_LEAVES=${CLUSTER_L4_LEAVES-S9.M6.4,S3.M3.2,S9.M7.4,S9.M6.1,S9.M5.1,S9.M5.4,S9.M5.2,S9.M5.3,S9.M6.2,S9.M6.3,S9.M2.1,S9.M2.2}
+L4_LEAVES=${CLUSTER_L4_LEAVES-S9.M6.4,S3.M3.2,S9.M7.4,S9.M6.1,S9.M5.1,S9.M5.4,S9.M5.2,S9.M5.3,S9.M6.2,S9.M6.3,S9.M2.1,S9.M2.2,S1.M2.1,S9.M6.5}
 L4_CONC=${CLUSTER_L4_CONC:-$CONC}
 (( L4_CONC <= 32 )) || { echo "L4 并发上限 32，当前 $L4_CONC" >&2; exit 2; }
 

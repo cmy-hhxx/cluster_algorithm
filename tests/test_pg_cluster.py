@@ -882,6 +882,70 @@ class TestPGClusterHTTP(unittest.TestCase):
         self.assertEqual(res_ro["bound"], 3)
         self.assertEqual([b["problem_id"] for c in backend_ro.bind_calls for b in c["bindings"]], [801, 802, 803])
 
+    def test_backfill_l4_interrupt_restores_clustered_instead_of_pending(self):
+        # 1) 网关阻塞时，已有 cluster_code 的 L4 在飞租约应通过 bind_clusters 恢复为 clustered，而非 fail(status=pending)
+        row_blocked = _sample_row(
+            901,
+            component="finquery",
+            cluster_code="S3.M3.2",
+            is_edge=True,
+            problem_detail={"definition": "d1", "reason": "r1"},
+        )
+        backend_blocked = FakeDataCoreBackend(
+            data_root=self.data_root,
+            l4_rows=[row_blocked],
+            trees=[{"tree_id": 5, "model": "aime_fast", "nodes": []}],
+        )
+        res_blocked = PG.run_backfill_l4_model(
+            backend_blocked,
+            "aime_fast",
+            ["S3.M3.2"],
+            gateway_checker=lambda: [],
+        )
+        self.assertEqual(res_blocked["rc"], 3)
+        self.assertEqual(backend_blocked.fail_calls, [])
+        self.assertEqual(len(backend_blocked.bind_calls), 1)
+        self.assertIsNone(backend_blocked.bind_calls[0]["tree_id"])
+        self.assertIsNone(backend_blocked.bind_calls[0]["cluster_version"])
+        self.assertEqual(
+            backend_blocked.bind_calls[0]["bindings"],
+            [{"problem_id": 901, "cluster_code": "S3.M3.2", "is_edge": True, "tags": []}],
+        )
+        self.assertEqual(backend_blocked.l4_statuses[901], "clustered")
+
+        # 2) l4_runner 异常中断时，同样应恢复为 clustered 且不调 fail_clusters
+        row_err = _sample_row(
+            902,
+            component="finquery",
+            cluster_code="S3.M3.2",
+            is_edge=False,
+            problem_detail={"definition": "d2", "reason": "r2"},
+        )
+        backend_err = FakeDataCoreBackend(
+            data_root=self.data_root,
+            l4_rows=[row_err],
+            trees=[{"tree_id": 5, "model": "aime_fast", "nodes": []}],
+        )
+
+        def boom_l4(_work_dir, _leaves_csv, _concurrency, *, force=False):
+            raise RuntimeError("boom")
+
+        with self.assertRaises(RuntimeError):
+            PG.run_backfill_l4_model(
+                backend_err,
+                "aime_fast",
+                ["S3.M3.2"],
+                l4_runner=boom_l4,
+                gateway_checker=lambda: ["http://gw"],
+            )
+        self.assertEqual(backend_err.fail_calls, [])
+        self.assertEqual(len(backend_err.bind_calls), 1)
+        self.assertEqual(
+            backend_err.bind_calls[0]["bindings"],
+            [{"problem_id": 902, "cluster_code": "S3.M3.2", "is_edge": False, "tags": []}],
+        )
+        self.assertEqual(backend_err.l4_statuses[902], "clustered")
+
 
 if __name__ == "__main__":
     unittest.main()

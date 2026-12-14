@@ -8,7 +8,7 @@ from .cfg import L4Config
 from .llm_client import ResponsesClient, parse_jsonl_rows
 from .tax_store import TaxonomyStore, load_prompt_file
 
-# 与主仓线上（bin/pg_cluster.py / bin/run_trees.sh）严格对齐的 12 个已验证 L4 父叶（42 子类）
+# 与主仓线上（bin/pg_cluster.py / bin/run_trees.sh）及 taxonomy/l4_nodes.json 严格对齐的 14 个静态 L4 父叶（51 子类）
 DEFAULT_L4_LEAVES = (
     "S9.M6.4",
     "S3.M3.2",
@@ -22,6 +22,8 @@ DEFAULT_L4_LEAVES = (
     "S9.M6.3",
     "S9.M2.1",
     "S9.M2.2",
+    "S1.M2.1",
+    "S9.M6.5",
 )
 
 

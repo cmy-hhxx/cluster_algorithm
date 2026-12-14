@@ -52,7 +52,7 @@ DEFAULT_PG_CORE_PATH = os.environ.get("PG_DATA_CORE_PATH", "/opt/pg_data_core")
 DEFAULT_DATA_ROOT = os.environ.get("AIME_DATA_ROOT", "/mnt/aime_eval_ssd/1_aime")
 DEFAULT_L4_LEAVES = os.environ.get(
     "CLUSTER_L4_LEAVES",
-    "S9.M6.4,S3.M3.2,S9.M7.4,S9.M6.1,S9.M5.1,S9.M5.4,S9.M5.2,S9.M5.3,S9.M6.2,S9.M6.3,S9.M2.1,S9.M2.2",
+    "S9.M6.4,S3.M3.2,S9.M7.4,S9.M6.1,S9.M5.1,S9.M5.4,S9.M5.2,S9.M5.3,S9.M6.2,S9.M6.3,S9.M2.1,S9.M2.2,S1.M2.1,S9.M6.5",
 )
 DELIVERABLE_FILES = (
     "cluster_tree.json",
@@ -979,6 +979,47 @@ def _release_in_flight(backend: PGBackend, worker_id: str, pids: set[int], reaso
         print(f"  [lease] 已释放 {len(items)} 条在飞租约回 pending（原因：{reason}）", file=sys.stderr)
     except Exception as exc:  # noqa: BLE001
         print(f"  WARN 释放 {len(items)} 条租约失败（等待服务端 lease 超时自动回收）：{exc}", file=sys.stderr)
+
+
+def _restore_l4_in_flight(
+    backend: PGBackend,
+    worker_id: str,
+    pids: set[int],
+    orig_by_pid: dict[int, dict[str, Any]],
+    reason: str,
+    *,
+    batch_size: int = 500,
+) -> None:
+    """L4 补钻中断/阻塞时，将已有合法 cluster_code 的在飞租约经 bind_clusters 恢复为 clustered（而非退回 pending）。"""
+    if not pids:
+        return
+    restore_bindings: list[dict[str, Any]] = []
+    no_code_pids: set[int] = set()
+    for pid in sorted(pids):
+        orig = orig_by_pid.get(pid) or {}
+        orig_code = C.clean(orig.get("cluster_code"))
+        if orig_code:
+            b: dict[str, Any] = {
+                "problem_id": pid,
+                "cluster_code": orig_code,
+                "is_edge": bool(orig.get("is_edge")),
+            }
+            if isinstance(orig.get("tags"), list):
+                b["tags"] = orig["tags"]
+            restore_bindings.append(b)
+        else:
+            no_code_pids.add(pid)
+
+    if restore_bindings:
+        try:
+            backend.bind_clusters(restore_bindings, tree_id=None, cluster_version=None, batch_size=batch_size)
+            print(f"  [lease] 已恢复 {len(restore_bindings)} 条 L4 在飞租约回 clustered（原因：{reason}）", file=sys.stderr)
+        except Exception as exc:  # noqa: BLE001
+            print(f"  WARN 恢复 {len(restore_bindings)} 条 L4 租约回 clustered 失败，退回 pending：{exc}", file=sys.stderr)
+            _release_in_flight(backend, worker_id, {int(b["problem_id"]) for b in restore_bindings}, reason)
+
+    if no_code_pids:
+        _release_in_flight(backend, worker_id, no_code_pids, reason)
 
 
 # ---------------------------------------------------------------- whole-tree static build & publish
@@ -2261,14 +2302,15 @@ def run_backfill_l4_model(
                 break
 
         seen_pids.update(int(r["problem_id"]) for r in rows)
+        orig_by_pid = {int(r["problem_id"]): r for r in rows}
         total_candidates += len(rows)
         in_flight = set() if ro_cursor_mode else {int(r["problem_id"]) for r in rows}
 
         try:
             if not gw_verified:
                 if not gateway_checker():
-                    print("  BLOCKED 归类网关全部不可达，释放 L4 租约回 pending", file=sys.stderr)
-                    _release_in_flight(backend, wid, in_flight, "l4 gateway blocked")
+                    print("  BLOCKED 归类网关全部不可达，恢复 L4 在飞租约回 clustered", file=sys.stderr)
+                    _restore_l4_in_flight(backend, wid, in_flight, orig_by_pid, "l4 gateway blocked", batch_size=bind_batch_size)
                     in_flight.clear()
                     return {"model": model, "candidates": total_candidates, "bound": total_bound, "rc": 3}
                 gw_verified = True
@@ -2371,7 +2413,7 @@ def run_backfill_l4_model(
             if raw_len < want:
                 break
         except BaseException as exc:  # noqa: BLE001
-            _release_in_flight(backend, wid, in_flight, f"l4 interrupted: {type(exc).__name__}: {exc}")
+            _restore_l4_in_flight(backend, wid, in_flight, orig_by_pid, f"l4 interrupted: {type(exc).__name__}: {exc}", batch_size=bind_batch_size)
             in_flight.clear()
             raise
 

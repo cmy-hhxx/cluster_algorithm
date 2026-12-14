@@ -36,5 +36,6 @@
  "watchlist-ops": "S8",
  "stock-analysis": "S8",
  "ticker-recommender": "S8",
- "recommendation-result-enhancement": "S8"
+ "recommendation-result-enhancement": "S8",
+ "get_page_content": "S7+S10"
 }

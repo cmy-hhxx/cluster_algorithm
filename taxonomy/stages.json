@@ -54,7 +54,8 @@
   "components": [
    "aime_memory_read",
    "aime_memory_write",
-   "get_user_context"
+   "get_user_context",
+   "get_page_content"
   ]
  },
  "S8": {
