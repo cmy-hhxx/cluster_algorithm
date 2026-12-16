@@ -695,6 +695,16 @@ class ClusterPkgS13Test(unittest.TestCase):
                         "label": "空答复", "definition": "网络中断", "reason": "空",
                     },
                     {
+                        "trace_id": "t_ask", "session_id": "s_ask", "component": "finquery",
+                        "question": "Analyze stock?", "final_answer": "Which ticker do you mean?", "trace_status": "ended_on_ask_user",
+                        "label": "反问澄清", "definition": "未给结论", "reason": "反问",
+                    },
+                    {
+                        "trace_id": "t_abort", "session_id": "s_abort", "component": "shell",
+                        "question": "Compare ETFs?", "final_answer": "Let me pull the chart.", "trace_status": "aborted_on_tool_call",
+                        "label": "无结论", "definition": "停在工具轮", "reason": "中断",
+                    },
+                    {
                         "trace_id": "t_ok", "session_id": "s_ok", "component": "finquery",
                         "question": "NVDA PE?", "final_answer": "NVDA trailing PE is 48.2x.", "finish_reason": "stop",
                         "label": "SQL报错", "definition": "SQL语法错误", "reason": "err",
@@ -705,9 +715,11 @@ class ClusterPkgS13Test(unittest.TestCase):
         self.assertEqual(res["verify"]["errors"], 0)
         idx = [json.loads(l) for l in open(os.path.join(out_dir, "item_index.jsonl"), encoding="utf-8")]
         by_tid = {r["trace_id"]: r["path"] for r in idx}
-        self.assertEqual(by_tid, {"t_s13": "S13.M3.1", "t_ok": "S3.M3.2"})
+        self.assertEqual(by_tid, {"t_s13": "S13.M3.1", "t_ask": "S13.M1.2", "t_abort": "S13.M1.1", "t_ok": "S3.M3.2"})
         brief = open(os.path.join(out_dir, "cluster_brief.md"), encoding="utf-8").read()
         self.assertIn("## 异常生成隔离（答案未正常生成）", brief)
+        self.assertIn("反问澄清未交付", brief)
+        self.assertIn("空壳无实质答复", brief)
         self.assertNotIn("答复空白中断", brief.split("## 异常生成隔离", 1)[0])
 
 

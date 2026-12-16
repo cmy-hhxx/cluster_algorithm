@@ -12,6 +12,7 @@ import json
 import os
 import re
 
+from . import qa_guard as QG
 from .tax_store import TaxonomyStore
 
 SKIP_DIRS = {".runs", ".delivery", ".archive", ".git", ".staging", "cluster",
@@ -136,6 +137,11 @@ def load_cases(cases_path: str):
             meta = r.get("meta") or {}
             trs = r.get("traces")
             tm = (trs[0].get("meta") or {}) if isinstance(trs, list) and trs and isinstance(trs[0], dict) else {}
+            fa_from_tr, ts_from_tr = QG.extract_trace_signals(r) if isinstance(trs, list) and trs else (None, "")
+            explicit_fa = (
+                r["final_answer"] if "final_answer" in r
+                else (meta["final_answer"] if "final_answer" in meta else tm.get("final_answer"))
+            )
             cases[tid] = {
                 "case_id": clean(r.get("case_id") or tid),
                 "question": clean(r.get("question") or meta.get("question") or tm.get("question") or tm.get("question_zh") or ""),
@@ -143,11 +149,9 @@ def load_cases(cases_path: str):
                 "request_time": clean(r.get("request_time") or meta.get("request_time") or ""),
                 "batch_id": clean(r.get("batch_id") or ""),
                 "model": clean(r.get("model") or r.get("version") or tm.get("mode") or ""),
-                "final_answer": (
-                    r["final_answer"] if "final_answer" in r
-                    else (meta["final_answer"] if "final_answer" in meta else tm.get("final_answer"))
-                ),
+                "final_answer": explicit_fa if explicit_fa is not None else fa_from_tr,
                 "finish_reason": clean(r.get("finish_reason") or meta.get("finish_reason") or tm.get("finish_reason") or ""),
+                "trace_status": clean(r.get("trace_status") or meta.get("trace_status") or tm.get("trace_status") or ts_from_tr or ""),
             }
     return cases
 
@@ -307,6 +311,7 @@ def scan_raw_items(input_path: str, cases_path: str, channel: str, tax: Taxonomy
                 None,
             )
             finish_reason = clean(c.get("finish_reason") or tmeta.get("finish_reason") or smeta.get("finish_reason") or rec.get("finish_reason"))
+            trace_status = clean(c.get("trace_status") or tmeta.get("trace_status") or smeta.get("trace_status") or rec.get("trace_status"))
 
             it = {
                 "key": key,
@@ -342,6 +347,8 @@ def scan_raw_items(input_path: str, cases_path: str, channel: str, tax: Taxonomy
                 it["final_answer"] = raw_fa
                 if finish_reason:
                     it["finish_reason"] = finish_reason
+                if trace_status:
+                    it["trace_status"] = trace_status
             items.append(it)
             if not is_reg or not stage:
                 if len(unknown_samples[comp_raw]) < 3:

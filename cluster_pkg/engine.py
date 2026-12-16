@@ -259,8 +259,9 @@ class ClusterEngine:
                     if fa is None:
                         continue
                     fr = next((x.get("finish_reason", "") for x in grp if x.get("finish_reason")), "")
+                    ts = next((x.get("trace_status", "") for x in grp if x.get("trace_status")), "")
                     q = next((x.get("question", "") for x in grp if x.get("question")), "")
-                    res = QG.rule_check_trace(q, fa, finish_reason=fr, attr_items=grp)
+                    res = QG.rule_check_trace(q, fa, finish_reason=fr, trace_status=ts, attr_items=grp)
                     if res["decision"] == "hit":
                         l1_traces += 1
                         for x in grp:
