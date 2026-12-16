@@ -13,7 +13,7 @@
 |---|---|---|
 | `aime_fast` / `aime_expert`（动态模型发现） | PG 16 + Data Core HTTP | `err=0 / mismatch=0` |
 
-- 版本 **4.8.3**；基础分类法 **182 叶**，**12 个高影响叶子已下钻到 L4（42 个子类）**。
+- 版本 **4.10.0**；基础分类法 **13 环节 × 7 机制 × 188 叶**（含 `S13`「答案未正常生成」trace 级前置拦截，**14 个静态 L4 父叶 / 51 个子类** + 动态 L4 演化引擎）。
 - **AIME 弗吉尼亚全量收口至 Data Core HTTP**：增量/L4 拉取、毒丸隔离、重入队、状态查询与树元数据发版全部走 `DATA_CORE_URL/api/v1/data-core/*`（支持纯密钥 `DATA_CORE_API_TOKEN` 跨机 Bearer 鉴权，`.deploy/env.sh` 强制 `chmod 600`）；守护进程每 **15 分钟**轮询 `/clusters/claim` → `/clusters/bind` & `/clusters/fail`，每日 CST 04:00 窗口（及新命中休眠叶时）用本地只读流式游标生成 10 件静态交付物并调 `POST /clusters/publish` 发版；动态评测集已迁回 `eval_data_server/dynamic_bench/`。接手生产先看 **[docs/handoff.md](docs/handoff.md)**。
 
 ## 文档

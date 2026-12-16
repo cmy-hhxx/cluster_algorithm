@@ -1,8 +1,8 @@
 {
- "version": "4.9.4",
- "taxonomy": "three-axis-v4.1 (12 环节 / 7 机制 / 182 模式 + 51 基线 L4 子类（14 父叶）+ 动态 L4 演化引擎；矩阵 67/84 有叶、17 格登记不适用；182/182 判别器全覆盖)",
+ "version": "4.10.0",
+ "taxonomy": "three-axis-v4.2 (13 环节 / 7 机制 / 188 模式 + 51 基线 L4 子类（14 父叶）+ 动态 L4 演化引擎 + S13 异常生成前置拦截；矩阵 69/91 有叶、22 格登记不适用；188/188 判别器全覆盖)",
  "created": "2026-10-28",
- "updated": "2026-12-14",
+ "updated": "2026-12-16",
  "changes": [
   "1.1.0 增加会话主口径、横切标签、syndrome、comp2l1 显式映射",
   "1.2.0 提示词升级为可判定规格：决策顺序、边界裁决表、真实样例、可执行自检、反模式清单",
@@ -55,7 +55,8 @@
   "4.9.1 修复 bin/l4_registry.runtime_dir(data_root) 传入 Path 对象时调用 .strip() 报错的回归缺陷（统一 os.fspath 归一化），同步加固 cluster_pkg.cfg._resolve_path / ClusterConfig.from_source 全面兼容 os.PathLike，并将测试桩改为 Path 覆盖全量单测",
   "4.9.2 治理动态 L4 命名与跨 L3 重叠缺陷（同步覆盖 cluster_pkg）：prompts/02_l4_induct.md 与 06_l4_extend.md 禁止整改祈使动词命名与侵占兄弟 L3；bin/l4_evolve.py 与 cluster_pkg/l4_evolve.py 门禁 2/3 新增祈使动词前缀拦截（IMPERATIVE_PREFIXES）、父叶套壳/同环节兄弟 L3 语义查重及更紧的试判分布阈值（max_share<=0.75, min_share>=0.08）；统一 taxonomy/l4_nodes.json 内 17 个历史动词命名；升级 pg_cluster.py rollback-l4 自动将 PG 绑定降级回 3 段父叶并写入 14 天冷却期",
   "4.9.3 双端接入 L4 统一 Lint、澄清 S9 跨 L3 边界并修复 force 重钻死循环：bin/taxonomy_lint.py 与 cluster_pkg/tax_store.py 同步校验 l4_nodes.json（祈使动词/悬空引用/自我引用/父叶套壳/跨 L3 重叠/同父叶重名）；taxonomy/l4_nodes.json 规范化 26 处「兄弟 .N」简写并补全 S9 期间/方向/合计跨 L3 排他边界；修复 bin/pg_cluster.py run_backfill_l4_model(force=True) 无限重拉前 500 条及保留旧 edge 标记的问题（优先 RO 单调游标、HTTP 回退 seen_pids 去重）",
-  "4.9.4 登记新组件 get_page_content（S7+S10）；统一静态 L4 基线单一真源为 14 父叶 / 51 子类（启用 S1.M2.1 与 S9.M6.5，移除偏问财措辞的 S3.M4.1 静态子类交给动态演化重拆，并在 pack_cluster_pkg.py 增加静态父叶防漂移校验）；修复 backfill-l4 中断时将已有 cluster_code 的行退回 pending 的缺陷（改为通过 Data Core HTTP bind_clusters 恢复为 clustered）"
+  "4.9.4 登记新组件 get_page_content（S7+S10）；统一静态 L4 基线单一真源为 14 父叶 / 51 子类（启用 S1.M2.1 与 S9.M6.5，移除偏问财措辞的 S3.M4.1 静态子类交给动态演化重拆，并在 pack_cluster_pkg.py 增加静态父叶防漂移校验）；修复 backfill-l4 中断时将已有 cluster_code 的行退回 pending 的缺陷（改为通过 Data Core HTTP bind_clusters 恢复为 clustered）",
+  "4.10.0 新增 S13「答案未正常生成」顶层特殊环节（4 叶）与 trace 级两层前置拦截（bin/qa_guard.py：无损保留诊断标签的 QA 预处理 + L1 零成本规则 + L2 灰区 LLM 复核），并新增 bin/pg_cluster.py backfill-s13 存量定向干跑抽检/回刷与 docs/pg_data_core_changes_s13_qa.md 契约；补齐 S11.M2.3（配图标的实体错配）与 S11.M7.3（图表文字乱码方块）并收窄 S9.M1.1 / S9.M7.4.3 边界；归类提示注入清洗后 question（S9/S11 附 answer_preview）、增加 {S1,S10,S3,S4} 受控因果链纠偏（前置硬规则 + 15% 熔断逃生口）与 uncertain=true 二次仲裁"
  ],
  "quality": {
   "evaluation": "audit 双盲 576 条；两人一致的 529 条为金标",

@@ -8,6 +8,7 @@ import re
 import threading
 import time
 
+from . import qa_guard as QG
 from .llm_client import ResponsesClient, parse_jsonl_rows
 from .tax_store import TaxonomyStore
 
@@ -27,18 +28,41 @@ def _matrix_na_section(na_lines) -> str:
     return "\n\n## 本环节不设叶子的机制（严禁自造下列机制，按指引改判）\n" + "\n".join(na_lines)
 
 
-def build_assign_prompt(l1: str, items, rules: str, inv_md: str, na_lines=None) -> str:
-    body = "\n".join(
-        json.dumps({k: it.get(k, "") for k in ("seq", "component", "label", "definition", "reason")}, ensure_ascii=False)
-        for it in items
+def _format_item_for_prompt(it, l1: str = "", extra=None) -> str:
+    obj = {k: it.get(k, "") for k in ("seq", "component", "label", "definition", "reason")}
+    cq = QG.clean_question(it.get("question"), max_chars=250)
+    if cq:
+        obj["question"] = cq
+    if l1 in ("S9", "S11") and it.get("final_answer") is not None:
+        ap = QG.make_answer_preview(it.get("final_answer"))
+        if ap:
+            obj["answer_preview"] = ap
+            obj["answer_len"] = len(QG.strip_surrogates(it.get("final_answer")).strip())
+    if extra:
+        obj.update(extra)
+    return json.dumps(obj, ensure_ascii=False)
+
+
+def _reroute_hint(l1: str) -> str:
+    targets = sorted(QG.CAUSAL_CHAIN_STAGES - {l1})
+    return (
+        f"\n\n## 因果链边界跨段逃生（仅极高置信时使用）\n"
+        f"- 仅当你确信该条目的**最早主因**明显落在邻近耦合环节（允许目标仅限：{', '.join(targets)}），而非本环节 `{l1}` 时，"
+        f'才可额外附带 `"reroute_stage": "<{"|".join(targets)}>"`（否则不要输出该字段）。\n'
+        f"- 即便填写了 `reroute_stage`，仍必须先给出 `{l1}` 内最接近的合法 `path` 作为兜底。"
     )
+
+
+def build_assign_prompt(l1: str, items, rules: str, inv_md: str, na_lines=None, allow_reroute: bool = False) -> str:
+    body = "\n".join(_format_item_for_prompt(it, l1=l1) for it in items)
     na_sec = _matrix_na_section(na_lines)
+    reroute_sec = _reroute_hint(l1) if (allow_reroute and l1 in QG.CAUSAL_CHAIN_STAGES) else ""
     return f"""你是归类员。本批共 {len(items)} 条，都已按 component 分到同一个环节；环节不用你判断。
 
 {rules}
 
 ## 类别清单（path 必须来自这里）
-{inv_md}{na_sec}
+{inv_md}{na_sec}{reroute_sec}
 
 ## 待判定条目（每行一个 JSON）
 {body}
@@ -66,10 +90,7 @@ def build_repair_prompt(l1: str, items, rejected: dict, rules: str, tax: Taxonom
     )
     na_lines = tax.l1_matrix_na_lines(l1)
     na_block = ("\n" + "\n".join(na_lines)) if na_lines else ""
-    body = "\n".join(
-        json.dumps({k: it.get(k, "") for k in ("seq", "component", "label", "definition", "reason")}, ensure_ascii=False)
-        for it in items
-    )
+    body = "\n".join(_format_item_for_prompt(it, l1=l1) for it in items)
     if allow_nofit:
         path_schema = "<上面的 id 或 NONE>"
         none_rule = (
@@ -223,6 +244,7 @@ class BatchClassifier:
             elif p in valid:
                 r["path"] = p
                 r["uncertain"] = True
+                r["_repaired"] = True
                 fixed.append(r)
                 repair_info[str(seq)] = {"rejected": rejected.get(seq, ""), "outcome": "repaired", "chosen": p}
             elif self.allow_nofit:
@@ -250,9 +272,13 @@ class BatchClassifier:
         ]
         return keep + fixed, nofit, True, repair_info
 
-    def _classify_slice(self, l1: str, chunk_id: str, items, rules: str, inv_md: str, valid, depth: int = 0):
+    def _classify_slice(self, l1: str, chunk_id: str, items, rules: str, inv_md: str, valid, depth: int = 0, allow_reroute: bool = False):
         """返回 (assigned_rows, nofit_records)。"""
-        prompt = build_assign_prompt(l1, items, rules, inv_md, na_lines=self.tax.l1_matrix_na_lines(l1))
+        prompt = build_assign_prompt(
+            l1, items, rules, inv_md,
+            na_lines=self.tax.l1_matrix_na_lines(l1),
+            allow_reroute=allow_reroute,
+        )
         last_err, last_rows, had_invalid = None, [], False
         for attempt in range(self.params.retries):
             try:
@@ -286,8 +312,8 @@ class BatchClassifier:
         if depth < 2 and len(items) >= 20:
             mid = len(items) // 2
             self.log(f"  {chunk_id}: 对半拆片 {len(items)} -> {mid}+{len(items) - mid}")
-            r1, n1 = self._classify_slice(l1, chunk_id, items[:mid], rules, inv_md, valid, depth + 1)
-            r2, n2 = self._classify_slice(l1, chunk_id, items[mid:], rules, inv_md, valid, depth + 1)
+            r1, n1 = self._classify_slice(l1, chunk_id, items[:mid], rules, inv_md, valid, depth + 1, allow_reroute=allow_reroute)
+            r2, n2 = self._classify_slice(l1, chunk_id, items[mid:], rules, inv_md, valid, depth + 1, allow_reroute=allow_reroute)
             return r1 + r2, n1 + n2
 
         # 若开启自适应建叶且只有部分行是越界路径（模型坚持索要新叶），保留合法行并把越界行转入建叶池
@@ -317,14 +343,64 @@ class BatchClassifier:
             )
         raise RuntimeError(f"{chunk_id}: 归类失败 ({last_err})")
 
+    def _arbitrate_uncertain(self, l1: str, chunk_id: str, unc_items, first_paths, rules: str, inv_md: str, valid):
+        out = {}
+        na_sec = _matrix_na_section(self.tax.l1_matrix_na_lines(l1))
+        for i in range(0, len(unc_items), 20):
+            batch = unc_items[i : i + 20]
+            body = "\n".join(
+                _format_item_for_prompt(it, l1=l1, extra={"prev_path": first_paths.get(it["seq"], "")})
+                for it in batch
+            )
+            prompt = f"""你是资深复核归类员。以下 {len(batch)} 条在首轮判为边界不清（uncertain=true），请结合 `question`、`definition`、`reason` 与 `prev_path` 做精准仲裁。
+
+{rules}
+
+## 类别清单（path 必须来自这里）
+{inv_md}{na_sec}
+
+## 待仲裁条目（每行一个 JSON）
+{body}
+
+## 输出要求
+只输出恰好 {len(batch)} 行 JSONL，每行一个对象：{{"seq": <原样带回>, "path": "{l1}.M<k>.<j>", "uncertain": <true|false>}}。
+- `path` 不可为空字符串，必须逐字来自上面「类别清单」。
+- 若仲裁后已有明确依据，将 `uncertain` 改为 `false`；若仍属真模糊边界则保持 `true`。
+- 不要解释、不要代码块、不要额外字段。"""
+            try:
+                rows = parse_jsonl_rows(self.client.complete_text(prompt))
+                with self._lock:
+                    self.stats["normalized"] += normalize_rows(rows, valid)
+                if is_valid_batch(rows, batch, l1, valid):
+                    for r in rows:
+                        out[r["seq"]] = r
+            except Exception as e:
+                self.log(f"  {chunk_id}: uncertain 二次仲裁跳过本批 ({e})，保留首轮判定")
+        return out
+
     def classify_all(self, todo_items, chunk_size: int):
         """按 L1 分片并发归类，返回 (assignments_dict[seq -> (path, edge)], nofit_by_l1[l1 -> list])。"""
         if not todo_items:
             return {}, {}
 
+        causal_on = bool(getattr(self.params, "causal_reroute", True))
+        reroute_max_rate = float(getattr(self.params, "reroute_max_rate", 0.15))
+        arb_on = bool(getattr(self.params, "uncertain_arbitrate", False))
+
         by_l1 = collections.defaultdict(list)
+        pre_rerouted = 0
         for it in todo_items:
-            by_l1[it["stage"]].append(it)
+            l1 = it["stage"]
+            if causal_on:
+                new_l1, old_l1 = QG.pre_reroute_causal_stage({"l1": l1, **it})
+                if old_l1 and new_l1 != l1:
+                    it["stage"] = new_l1
+                    it["rerouted_from"] = old_l1
+                    l1 = new_l1
+                    pre_rerouted += 1
+            by_l1[l1].append(it)
+        if pre_rerouted:
+            self.log(f"因果链前置纠偏：{pre_rerouted} 条")
 
         chunks = []
         for l1 in sorted(by_l1, key=lambda s: int(s[1:]) if s[1:].isdigit() else 99):
@@ -344,9 +420,10 @@ class BatchClassifier:
             rules, inv_md, valid = self.tax.load_stage_rules(l1)
             t0 = time.time()
             passes, all_nofit = [], []
+            allow_rr = (self.params.consensus == 1 and causal_on and l1 in QG.CAUSAL_CHAIN_STAGES)
             for p_idx in range(self.params.consensus):
                 try:
-                    rows, nf = self._classify_slice(l1, cid, part, rules, inv_md, valid)
+                    rows, nf = self._classify_slice(l1, cid, part, rules, inv_md, valid, allow_reroute=allow_rr)
                 except InvalidClassificationError as exc:
                     self._write_unresolved(cid, exc)
                     raise
@@ -355,10 +432,65 @@ class BatchClassifier:
                     all_nofit = nf
             nofit_seqs = {x["item"]["seq"] for x in all_nofit}
             if len(passes) == 1:
-                out = [
-                    (r["seq"], r["path"], bool(r.get("uncertain", r.get("edge", False))))
-                    for r in passes[0] if r["seq"] not in nofit_seqs
-                ]
+                rows_p1 = [r for r in passes[0] if r["seq"] not in nofit_seqs]
+                item_by_seq = {it["seq"]: it for it in part}
+                repaired_seqs = {r["seq"] for r in rows_p1 if r.get("_repaired")}
+                final_map = {
+                    r["seq"]: [r["seq"], r["path"], bool(r.get("uncertain", r.get("edge", False)))]
+                    for r in rows_p1
+                }
+                rerouted_seqs = set()
+                if allow_rr:
+                    allowed_tgts = QG.CAUSAL_CHAIN_STAGES - {l1}
+                    rr_by_tgt = collections.defaultdict(list)
+                    for r in rows_p1:
+                        tgt = str(r.get("reroute_stage") or "").strip().upper()
+                        if tgt in allowed_tgts and r["seq"] in item_by_seq:
+                            rr_by_tgt[tgt].append(item_by_seq[r["seq"]])
+                    total_rr = sum(len(v) for v in rr_by_tgt.values())
+                    if total_rr:
+                        if len(part) >= 10 and (total_rr / len(part)) > reroute_max_rate:
+                            self.log(f"  {cid}: 跨段逃生触发熔断 ({total_rr}/{len(part)} > {reroute_max_rate:.0%})，保留 {l1}")
+                        else:
+                            for tgt, sub_items in sorted(rr_by_tgt.items()):
+                                try:
+                                    t_rules, t_inv, t_valid = self.tax.load_stage_rules(tgt)
+                                    rr_rows, rr_nf = self._classify_slice(
+                                        tgt, f"{cid}->reroute_{tgt}", sub_items, t_rules, t_inv, t_valid, allow_reroute=False
+                                    )
+                                    rr_nf_seqs = {x["item"]["seq"] for x in rr_nf}
+                                    for rr in rr_rows:
+                                        if rr["seq"] not in rr_nf_seqs:
+                                            final_map[rr["seq"]] = [
+                                                rr["seq"], rr["path"], bool(rr.get("uncertain", rr.get("edge", False)))
+                                            ]
+                                            rerouted_seqs.add(rr["seq"])
+                                    with self._lock:
+                                        self.stats["rerouted"] += len(rerouted_seqs)
+                                except Exception as e:
+                                    self.log(f"  {cid}: 跨段纠偏 {l1}->{tgt} 失败 ({e})，保留首轮判定")
+
+                if arb_on:
+                    unc_seqs = [
+                        it["seq"] for it in part
+                        if it["seq"] in final_map
+                        and final_map[it["seq"]][2]
+                        and it["seq"] not in repaired_seqs
+                        and it["seq"] not in rerouted_seqs
+                        and not it.get("rerouted_from")
+                    ]
+                    if unc_seqs:
+                        arb_res = self._arbitrate_uncertain(
+                            l1, cid, [item_by_seq[s] for s in unc_seqs],
+                            {s: final_map[s][1] for s in unc_seqs}, rules, inv_md, valid
+                        )
+                        with self._lock:
+                            self.stats["arbitrated"] += len(arb_res)
+                        for s, ar in arb_res.items():
+                            final_map[s][1] = ar["path"]
+                            final_map[s][2] = bool(ar.get("uncertain", True))
+
+                out = [tuple(final_map[r["seq"]]) for r in rows_p1]
             else:
                 votes = collections.defaultdict(list)
                 for rows in passes:

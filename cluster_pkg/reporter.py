@@ -400,9 +400,11 @@ def verify_bundle(out_dir: str) -> dict:
 def _write_reports(t: dict, v: dict, inv: dict, out_dir: str):
     m, root = t["meta"], t["tree"]
     leaves = [l3 for l1 in root["children"] for l2 in l1["children"] for l3 in l2["children"]]
-    ranked = sorted([x for x in leaves if not x.get("low_sample")], key=lambda x: -x["sessions"])[:3]
+    biz_leaves = [l3 for l1 in root["children"] if l1["id"] != "S13" for l2 in l1["children"] for l3 in l2["children"]]
+    ranked_pool = biz_leaves if biz_leaves else leaves
+    ranked = sorted([x for x in ranked_pool if not x.get("low_sample")], key=lambda x: -x["sessions"])[:3]
     if not ranked:
-        ranked = sorted(leaves, key=lambda x: -x["sessions"])[:3]
+        ranked = sorted(ranked_pool, key=lambda x: -x["sessions"])[:3]
     low = [x for x in leaves if x.get("low_sample")]
 
     brief = [
@@ -423,6 +425,23 @@ def _write_reports(t: dict, v: dict, inv: dict, out_dir: str):
             f"- **该谁修**：{l1['name']}",
             f"- **占全部条目**：{l3['share']:.1%}；同一会话只计 1 次。", "",
         ]
+
+    s13_node = next((x for x in root["children"] if x.get("id") == "S13" and x.get("count", 0) > 0), None)
+    if s13_node:
+        s13_leaves = sorted(
+            [l3 for l2 in s13_node["children"] for l3 in l2["children"]],
+            key=lambda x: -x["sessions"],
+        )
+        brief += [
+            "## 异常生成隔离（答案未正常生成）", "",
+            f"> 以下 {s13_node['count']:,} 条（{s13_node['sessions']:,} 个会话，占全量 {s13_node['share']:.1%}）"
+            "已在 trace 粒度前置隔离，不参与上方正常业务迭代排名。", "",
+        ]
+        for s13_l3 in s13_leaves:
+            brief.append(
+                f"- **{s13_l3['name']}**（{s13_l3['sessions']:,} 会话 / {s13_l3['count']:,} 条）：{s13_l3.get('plain', '')}"
+            )
+        brief.append("")
 
     parent = {l3["id"]: l1["name"] for l1 in root["children"] for l2 in l1["children"] for l3 in l2["children"]}
     subs = [(l3, l4) for l3 in leaves for l4 in l3.get("children", [])]

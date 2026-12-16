@@ -56,6 +56,11 @@ class ClusterParams:
     path_repair: bool = True
     sessions_all: int = 0
     font_path: str = ""
+    qa_guard_s13: bool = True
+    causal_reroute: bool = True
+    reroute_max_rate: float = 0.15
+    uncertain_arbitrate: bool = False
+    arbitrate_effort: str = "low"
 
 
 @dataclass
@@ -159,6 +164,11 @@ class ClusterConfig:
             path_repair=bool(cl_raw.get("path_repair", True)),
             sessions_all=int(cl_raw.get("sessions_all", 0)),
             font_path=_resolve_path(cl_raw.get("font_path") or os.environ.get("CLUSTER_CHART_FONT", ""), bdir),
+            qa_guard_s13=bool(cl_raw.get("qa_guard_s13", True)),
+            causal_reroute=bool(cl_raw.get("causal_reroute", True)),
+            reroute_max_rate=float(cl_raw.get("reroute_max_rate", 0.15)),
+            uncertain_arbitrate=bool(cl_raw.get("uncertain_arbitrate", False)),
+            arbitrate_effort=str(cl_raw.get("arbitrate_effort", "low") or "low").strip(),
         )
 
         ad_raw = raw.get("adaptive")

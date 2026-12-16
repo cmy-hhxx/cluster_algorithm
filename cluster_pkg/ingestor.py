@@ -143,6 +143,11 @@ def load_cases(cases_path: str):
                 "request_time": clean(r.get("request_time") or meta.get("request_time") or ""),
                 "batch_id": clean(r.get("batch_id") or ""),
                 "model": clean(r.get("model") or r.get("version") or tm.get("mode") or ""),
+                "final_answer": (
+                    r["final_answer"] if "final_answer" in r
+                    else (meta["final_answer"] if "final_answer" in meta else tm.get("final_answer"))
+                ),
+                "finish_reason": clean(r.get("finish_reason") or meta.get("finish_reason") or tm.get("finish_reason") or ""),
             }
     return cases
 
@@ -297,6 +302,11 @@ def scan_raw_items(input_path: str, cases_path: str, channel: str, tax: Taxonomy
             tool, comp_label, stage, role_tax, is_reg = tax.canon_component(comp_raw)
             role = clean(p.get("component_role")) or role_tax
             family = clean(p.get("component_family"))
+            raw_fa = next(
+                (v for v in (c.get("final_answer"), tmeta.get("final_answer"), smeta.get("final_answer"), rec.get("final_answer")) if v is not None),
+                None,
+            )
+            finish_reason = clean(c.get("finish_reason") or tmeta.get("finish_reason") or smeta.get("finish_reason") or rec.get("finish_reason"))
 
             it = {
                 "key": key,
@@ -328,6 +338,10 @@ def scan_raw_items(input_path: str, cases_path: str, channel: str, tax: Taxonomy
                 "definition": clean(p.get("definition")),
                 "reason": clean(p.get("reason")),
             }
+            if raw_fa is not None:
+                it["final_answer"] = raw_fa
+                if finish_reason:
+                    it["finish_reason"] = finish_reason
             items.append(it)
             if not is_reg or not stage:
                 if len(unknown_samples[comp_raw]) < 3:

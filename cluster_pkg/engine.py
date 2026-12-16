@@ -8,6 +8,7 @@ import tempfile
 import time
 from typing import Any, Dict, Union
 
+from . import qa_guard as QG
 from .adaptive_leaf import induct_and_assign_missing_leaves, resolve_unknown_components
 from .cfg import ClusterConfig
 from .classifier import BatchClassifier
@@ -17,7 +18,7 @@ from .llm_client import ResponsesClient
 from .reporter import aggregate_and_deliver
 from .tax_store import TaxonomyStore
 
-__version__ = "4.9.4"
+__version__ = "4.10.0"
 
 
 def _atomic_publish_staging(staging_dir: str, stage_tax_dir: str, out_dir: str):
@@ -239,6 +240,63 @@ class ClusterEngine:
             if not final_items:
                 raise RuntimeError("输入中没有可聚类的有效 problem 条目")
 
+            # 5b) Trace-level S13 异常生成前置拦截
+            normal_todo = list(todo_items)
+            s13_intercepted_seqs = set()
+            if (
+                self.cfg.cluster.qa_guard_s13
+                and normal_todo
+                and any(it.get("final_answer") is not None for it in normal_todo)
+            ):
+                by_trace = {}
+                for it in normal_todo:
+                    by_trace.setdefault(it["trace_id"], []).append(it)
+                gray_traces = []
+                l1_traces = 0
+                l2_traces = 0
+                for tid, grp in by_trace.items():
+                    fa = next((x.get("final_answer") for x in grp if x.get("final_answer") is not None), None)
+                    if fa is None:
+                        continue
+                    fr = next((x.get("finish_reason", "") for x in grp if x.get("finish_reason")), "")
+                    q = next((x.get("question", "") for x in grp if x.get("question")), "")
+                    res = QG.rule_check_trace(q, fa, finish_reason=fr, attr_items=grp)
+                    if res["decision"] == "hit":
+                        l1_traces += 1
+                        for x in grp:
+                            assignments[x["seq"]] = (res["path"], bool(res["edge"]))
+                            s13_intercepted_seqs.add(x["seq"])
+                    elif res["decision"] == "gray":
+                        m = res["metrics"]
+                        gray_traces.append({
+                            "trace_id": tid,
+                            "question": q,
+                            "answer_preview": m["answer_preview"],
+                            "raw_len": m["raw_len"],
+                            "effective_len": m["effective_len"],
+                            "finish_reason": m["finish_reason"],
+                            "attr_clues": " || ".join(
+                                f"{x.get('label', '')}: {str(x.get('definition') or '')[:120]}" for x in grp[:3]
+                            ),
+                        })
+                if gray_traces:
+                    p_s13 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompts", "07_s13_verify.md")
+                    if os.path.isfile(p_s13):
+                        with open(p_s13, encoding="utf-8") as fh:
+                            prompt_tpl = fh.read()
+                        gray_hits = QG.verify_gray_traces_llm(gray_traces, client.complete_text, prompt_tpl)
+                        for tid, (path, is_edge) in gray_hits.items():
+                            l2_traces += 1
+                            for x in by_trace[tid]:
+                                assignments[x["seq"]] = (path, bool(is_edge))
+                                s13_intercepted_seqs.add(x["seq"])
+                if s13_intercepted_seqs:
+                    self.log(
+                        f"S13 前置拦截：{len(s13_intercepted_seqs)} 条 / {l1_traces + l2_traces} traces"
+                        f"（L1规则={l1_traces}, L2灰区确认={l2_traces}）"
+                    )
+                    normal_todo = [it for it in normal_todo if it["seq"] not in s13_intercepted_seqs]
+
             # 6) 批量并发归类
             chunk_size = self.cfg.cluster.chunk_size or (60 if effective_mode == "incremental" else 200)
             allow_nofit = self.cfg.adaptive.enabled and self.cfg.adaptive.auto_leaf
@@ -251,7 +309,7 @@ class ClusterEngine:
                 logger=self.log,
                 unresolved_dir=unresolved_dir,
             )
-            newly_assigned, nofit_by_l1 = classifier.classify_all(todo_items, chunk_size=chunk_size)
+            newly_assigned, nofit_by_l1 = classifier.classify_all(normal_todo, chunk_size=chunk_size)
             assignments.update(newly_assigned)
 
             # 7) 缺叶自适应归纳与指派
@@ -270,7 +328,7 @@ class ClusterEngine:
 
             # 8) L4 第四层子类下钻
             items_by_seq = {it["seq"]: it for it in final_items}
-            newly_seqs = {it["seq"] for it in todo_items}
+            newly_seqs = {it["seq"] for it in normal_todo}
             unfit_records = []
             l4_updated = apply_l4_drilldown(
                 items_by_seq=items_by_seq,

@@ -10,9 +10,13 @@
 输出写到 <run>/assign/<chunk>.out.jsonl，每行 {"seq":..,"path":"S3.M4.1","edge":false}。
 已存在且 seq 完整的 .out.jsonl 会跳过（--force 强制重跑）。
 """
-import argparse, concurrent.futures, itertools, json, os, random, re, sys, threading, time, urllib.request
+import argparse, concurrent.futures, contextlib, itertools, json, os, random, re, sys, threading, time, urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import qa_guard as QG  # noqa: E402
 GATEWAYS = [u.strip().rstrip("/") for u in os.environ.get(
     "CLUSTER_GATEWAYS",
     "http://interactive-djahh4fczrhq:5001/v1,http://interactive-s4lvy0mmvu32:5001/v1").split(",") if u.strip()]
@@ -29,11 +33,17 @@ REQUEST_ATTEMPTS = int(os.environ.get("CLUSTER_REQUEST_ATTEMPTS", "8"))
 PATH_REPAIR = os.environ.get("CLUSTER_PATH_REPAIR", "1").strip().lower() not in ("0", "false", "no")
 REPAIR_LOG = os.environ.get("CLUSTER_REPAIR_LOG",
                             os.path.join(ROOT, "logs", "missing_leaf_candidates.jsonl"))
+CAUSAL_REROUTE = os.environ.get("CLUSTER_CAUSAL_REROUTE", "1").strip().lower() not in ("0", "false", "no")
+REROUTE_MAX_RATE = float(os.environ.get("CLUSTER_REROUTE_MAX_RATE", "0.15"))
+UNCERTAIN_ARBITRATE = os.environ.get("CLUSTER_UNCERTAIN_ARBITRATE", "1").strip().lower() not in ("0", "false", "no")
+ARBITRATE_EFFORT = os.environ.get("CLUSTER_ARBITRATE_EFFORT", "low").strip() or "low"
+CAUSAL_CHAIN = QG.CAUSAL_CHAIN_STAGES
 
 TEMPERATURE = None
 _lock = threading.Lock()
+_tls = threading.local()
 _stats = {"chunks": 0, "calls": 0, "items": 0, "failed": 0, "normalized": 0, "reused": 0,
-          "repaired": 0, "nofit": 0}
+          "repaired": 0, "nofit": 0, "rerouted": 0, "arbitrated": 0, "arbitrate_changed": 0}
 _REUSE = {}   # seq -> {path, edge}：复用上一版判定（--reuse），命中条目不再调模型
 
 
@@ -103,10 +113,21 @@ def _is_throttle(e):
     return code in (429, 503, 502, 504)
 
 
+@contextlib.contextmanager
+def _use_effort(effort):
+    prev = getattr(_tls, "effort", None)
+    _tls.effort = effort
+    try:
+        yield
+    finally:
+        _tls.effort = prev
+
+
 def call(gateways, prompt):
     body = {"model": MODEL, "input": prompt, "max_output_tokens": MAX_TOKENS}
-    if REASONING and REASONING != "default":
-        body["reasoning"] = {"effort": REASONING}
+    eff = getattr(_tls, "effort", None) or REASONING
+    if eff and eff != "default":
+        body["reasoning"] = {"effort": eff}
     if TEMPERATURE is not None:
         body["temperature"] = TEMPERATURE
     payload = json.dumps(body).encode()
@@ -166,16 +187,39 @@ def _matrix_na_section(l1):
     return "\n\n## 本环节不设叶子的机制（严禁自造下列机制，按指引改判）\n" + "\n".join(na_lines)
 
 
-def build_prompt(l1, chunk, items, rules, inv):
-    body = "\n".join(json.dumps({k: it.get(k, "") for k in ("seq", "component", "label", "definition", "reason")},
-                                ensure_ascii=False) for it in items)
+def _format_item_for_prompt(it, extra=None):
+    obj = {k: it.get(k, "") for k in ("seq", "component", "label", "definition", "reason")}
+    if it.get("question"):
+        obj["question"] = it["question"]
+    if it.get("answer_preview"):
+        obj["answer_preview"] = it["answer_preview"]
+        if it.get("answer_len") is not None:
+            obj["answer_len"] = it["answer_len"]
+    if extra:
+        obj.update(extra)
+    return json.dumps(obj, ensure_ascii=False)
+
+
+def _reroute_hint(l1):
+    targets = sorted(CAUSAL_CHAIN - {l1})
+    return (
+        f"\n\n## 因果链边界跨段逃生（仅极高置信时使用）\n"
+        f"- 仅当你确信该条目的**最早主因**明显落在邻近耦合环节（允许目标仅限：{', '.join(targets)}），而非本环节 `{l1}` 时，"
+        f'才可额外附带 `"reroute_stage": "<{ "|".join(targets) }>"`（否则不要输出该字段）。\n'
+        f"- 即便填写了 `reroute_stage`，仍必须先给出 `{l1}` 内最接近的合法 `path` 作为兜底。"
+    )
+
+
+def build_prompt(l1, chunk, items, rules, inv, allow_reroute=False):
+    body = "\n".join(_format_item_for_prompt(it) for it in items)
     na_sec = _matrix_na_section(l1)
+    reroute_sec = _reroute_hint(l1) if (allow_reroute and CAUSAL_REROUTE and l1 in CAUSAL_CHAIN) else ""
     return f"""你是归类员。本批共 {len(items)} 条，都已按 component 分到同一个环节；环节不用你判断。
 
 {rules}
 
 ## 类别清单（path 必须来自这里）
-{inv}{na_sec}
+{inv}{na_sec}{reroute_sec}
 
 ## 待判定条目（每行一个 JSON）
 {body}
@@ -184,6 +228,29 @@ def build_prompt(l1, chunk, items, rules, inv):
 只输出恰好 {len(items)} 行 JSONL，每行一个对象：{{"seq": <原样带回>, "path": "{l1}.M<k>.<j>", "uncertain": <true|false>}}。
 - `path` 不可为空字符串，必须逐字来自上面「类别清单」。
 - 不要解释、不要代码块、不要额外字段。每条都必须有输出，seq 必须与输入一一对应。"""
+
+
+def build_arbitrate_prompt(l1, items, first_paths, rules, inv):
+    body = "\n".join(
+        _format_item_for_prompt(it, {"prev_path": first_paths.get(it["seq"], "")})
+        for it in items
+    )
+    na_sec = _matrix_na_section(l1)
+    return f"""你是资深复核归类员。以下 {len(items)} 条在首轮判为边界不清（uncertain=true），请结合 `question`、`definition`、`reason` 与 `prev_path` 做精准仲裁。
+
+{rules}
+
+## 类别清单（path 必须来自这里）
+{inv}{na_sec}
+
+## 待仲裁条目（每行一个 JSON）
+{body}
+
+## 输出要求
+只输出恰好 {len(items)} 行 JSONL，每行一个对象：{{"seq": <原样带回>, "path": "{l1}.M<k>.<j>", "uncertain": <true|false>}}。
+- `path` 不可为空字符串，必须逐字来自上面「类别清单」。
+- 若仲裁后已有明确依据，将 `uncertain` 改为 `false`；若仍属真模糊边界则保持 `true`。
+- 不要解释、不要代码块、不要额外字段。"""
 
 
 class InvalidOutput(RuntimeError):
@@ -278,9 +345,7 @@ def build_repair_prompt(l1, chunk, items, rejected, rules):
                     for p, n in sorted(counts.items(), key=lambda kv: -kv[1]))
     na_lines = l1_matrix_na_lines(l1)
     na_block = ("\n" + "\n".join(na_lines)) if na_lines else ""
-    body = "\n".join(json.dumps({k: it.get(k, "") for k in
-                                 ("seq", "component", "label", "definition", "reason")},
-                                ensure_ascii=False) for it in items)
+    body = "\n".join(_format_item_for_prompt(it) for it in items)
     return f"""你是归类员，正在复核一批上一轮判定被退回的条目（共 {len(items)} 条）。
 
 {rules}
@@ -376,6 +441,7 @@ def repair_once(gateways, l1, chunk, items, last_rows, rules, valid):
 
     for r in fixed:
         r["uncertain"] = True          # 重问选中 = 边界判定，下游按 edge 复核
+        r["_repaired"] = True
         it = next((x for x in bad if x["seq"] == r.get("seq")), {})
         note_repair({"chunk": chunk, "l1": l1, "seq": r.get("seq"), "outcome": "repaired",
                      "rejected": info[str(r.get("seq"))]["rejected"], "chosen": r["path"],
@@ -387,8 +453,8 @@ def repair_once(gateways, l1, chunk, items, last_rows, rules, valid):
     return True, keep + fixed, False, info
 
 
-def classify_items(gateways, l1, chunk, items, rules, inv, valid, retries, depth=0):
-    prompt = build_prompt(l1, chunk, items, rules, inv)
+def classify_items(gateways, l1, chunk, items, rules, inv, valid, retries, depth=0, allow_reroute=False):
+    prompt = build_prompt(l1, chunk, items, rules, inv, allow_reroute=allow_reroute)
     last_err, last_rows, invalid = None, [], False
     for attempt in range(retries):
         try:
@@ -419,8 +485,28 @@ def classify_items(gateways, l1, chunk, items, rules, inv, valid, retries, depth
     log(f"{chunk}: split {len(items)} -> {mid}+{len(items)-mid} after {last_err}")
     parts = []
     for sub in (items[:mid], items[mid:]):
-        parts.append(classify_items(gateways, l1, chunk, sub, rules, inv, valid, retries, depth + 1))
+        parts.append(classify_items(gateways, l1, chunk, sub, rules, inv, valid, retries, depth + 1,
+                                    allow_reroute=allow_reroute))
     return parts[0] + parts[1]
+
+
+def arbitrate_uncertain(gateways, l1, chunk, unc_items, first_paths, rules, inv, valid):
+    """Targeted secondary arbitration with higher reasoning effort for uncertain=true items."""
+    out = {}
+    eff = ARBITRATE_EFFORT if ARBITRATE_EFFORT != "default" else "low"
+    for i in range(0, len(unc_items), 20):
+        batch = unc_items[i : i + 20]
+        prompt = build_arbitrate_prompt(l1, batch, first_paths, rules, inv)
+        try:
+            with _use_effort(eff):
+                rows = parse_rows(call(gateways, prompt))
+            _stats["normalized"] += normalize_rows(rows, valid)
+            if valid_rows(rows, batch, l1, valid):
+                for r in rows:
+                    out[r["seq"]] = r
+        except Exception as e:  # noqa: BLE001
+            log(f"{chunk}: uncertain 二次仲裁跳过本批（{e}），保留首轮判定")
+    return out
 
 
 def done_rows(path, want):
@@ -456,8 +542,10 @@ def run_chunk(gateways, work, meta, args):
         return len(reused)
     rules, inv, valid = load_rules(l1)
     t0 = time.time()
+    allow_reroute = (args.consensus == 1 and CAUSAL_REROUTE and l1 in CAUSAL_CHAIN)
     try:
-        passes = [classify_items(gateways, l1, chunk, todo, rules, inv, valid, args.retries)
+        passes = [classify_items(gateways, l1, chunk, todo, rules, inv, valid, args.retries,
+                                 allow_reroute=allow_reroute)
                   for _ in range(max(1, args.consensus))]
     except InvalidOutput as e:
         # 不兜底：模型给不出合法叶就是缺叶或幻觉，宁可整片失败也不猜。
@@ -476,8 +564,69 @@ def run_chunk(gateways, work, meta, args):
         raise
     if len(passes) == 1:
         rows = passes[0]
-        out = [{"seq": r["seq"], "path": r["path"],
-                "edge": bool(r.get("uncertain", r.get("edge", False)))} for r in rows]
+        item_by_seq = {it["seq"]: it for it in todo}
+        repaired_seqs = {r["seq"] for r in rows if r.get("_repaired")}
+        final_map = {}
+        for r in rows:
+            rec = {"seq": r["seq"], "path": r["path"],
+                   "edge": bool(r.get("uncertain", r.get("edge", False)))}
+            rf = item_by_seq.get(r["seq"], {}).get("rerouted_from")
+            if rf:
+                rec["rerouted_from"] = rf
+            final_map[r["seq"]] = rec
+
+        # Controlled LLM cross-stage reroute strictly within {S1, S10, S3, S4}
+        if allow_reroute:
+            allowed_targets = CAUSAL_CHAIN - {l1}
+            reroute_by_target = {}
+            for r in rows:
+                tgt = str(r.get("reroute_stage") or "").strip().upper()
+                if tgt in allowed_targets and r["seq"] in item_by_seq:
+                    reroute_by_target.setdefault(tgt, []).append(item_by_seq[r["seq"]])
+            total_rr = sum(len(v) for v in reroute_by_target.values())
+            if total_rr:
+                if len(todo) >= 10 and (total_rr / len(todo)) > REROUTE_MAX_RATE:
+                    log(f"{chunk}: 跨段逃生触发熔断（{total_rr}/{len(todo)} > {REROUTE_MAX_RATE:.0%}），保留原环节 {l1}")
+                else:
+                    for tgt, sub_items in sorted(reroute_by_target.items()):
+                        try:
+                            t_rules, t_inv, t_valid = load_rules(tgt)
+                            rr_rows = classify_items(
+                                gateways, tgt, f"{chunk}->reroute_{tgt}", sub_items,
+                                t_rules, t_inv, t_valid, args.retries, allow_reroute=False
+                            )
+                            for rr in rr_rows:
+                                final_map[rr["seq"]] = {
+                                    "seq": rr["seq"],
+                                    "path": rr["path"],
+                                    "edge": bool(rr.get("uncertain", rr.get("edge", False))),
+                                    "rerouted_from": l1,
+                                }
+                            _stats["rerouted"] += len(rr_rows)
+                            log(f"{chunk}: 因果链跨段纠偏 {l1} -> {tgt}（{len(rr_rows)} 条）")
+                        except Exception as e:  # noqa: BLE001
+                            log(f"{chunk}: 跨段纠偏 {l1}->{tgt} 失败（{e}），保留首轮判定")
+
+        # Targeted secondary arbitration ONLY for uncertain=true items when primary reasoning is off
+        if UNCERTAIN_ARBITRATE and REASONING == "none":
+            unc_seqs = [
+                it["seq"] for it in todo
+                if final_map[it["seq"]]["edge"]
+                and it["seq"] not in repaired_seqs
+                and not final_map[it["seq"]].get("rerouted_from")
+            ]
+            if unc_seqs:
+                unc_items = [item_by_seq[s] for s in unc_seqs]
+                first_paths = {s: final_map[s]["path"] for s in unc_seqs}
+                arb_res = arbitrate_uncertain(gateways, l1, chunk, unc_items, first_paths, rules, inv, valid)
+                _stats["arbitrated"] += len(arb_res)
+                for s, ar in arb_res.items():
+                    if ar["path"] != final_map[s]["path"]:
+                        _stats["arbitrate_changed"] += 1
+                    final_map[s]["path"] = ar["path"]
+                    final_map[s]["edge"] = bool(ar.get("uncertain", True))
+
+        out = [final_map[r["seq"]] for r in rows]
     else:
         votes = {}
         for rows in passes:
@@ -545,6 +694,10 @@ def main():
         bits.append(f"repaired={_stats['repaired']}")
     if _stats["nofit"]:
         bits.append(f"nofit={_stats['nofit']}")
+    if _stats["rerouted"]:
+        bits.append(f"rerouted={_stats['rerouted']}")
+    if _stats["arbitrated"]:
+        bits.append(f"arbitrated={_stats['arbitrated']}(changed={_stats['arbitrate_changed']})")
     bits.append(f"rate={_stats['items']/max(dt,1)*60:.0f} items/min")
     print("\n" + " ".join(bits))
     if failed:

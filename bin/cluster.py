@@ -19,6 +19,9 @@ import argparse, collections, datetime, glob, hashlib, json, os, re, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOW_SAMPLE = 10
 ROOT = os.path.dirname(HERE)
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import qa_guard as QG  # noqa: E402
 
 
 # ---------------------------------------------------------------- helpers
@@ -372,6 +375,8 @@ def cmd_chunk(a):
     c2l = load_comp2l1()
     by = collections.defaultdict(list)
     unknown = collections.Counter()
+    reroute_on = os.environ.get('CLUSTER_CAUSAL_REROUTE', '1').strip().lower() not in ('0', 'false', 'no')
+    rerouted_cnt = 0
     for it in items:
         # v4：条目自带 stage（由 component+role 在 ingest 定死），老 run 退回 comp2l1
         l1 = it.get('stage') or c2l.get(it['component'])
@@ -381,6 +386,13 @@ def cmd_chunk(a):
             unknown[it['component']] += 1
             sys.exit(f'未登记 component：{it["component"]!r}。请先写入 taxonomy/components.json 并指定所属段，再重跑。')
         it['l1'] = l1
+        if reroute_on:
+            new_l1, old_l1 = QG.pre_reroute_causal_stage(it)
+            if old_l1 and new_l1 != l1:
+                it['l1'] = new_l1
+                it['rerouted_from'] = old_l1
+                l1 = new_l1
+                rerouted_cnt += 1
         by[l1].append(it)
     outdir = os.path.join(a.work, 'assign')
     os.makedirs(outdir, exist_ok=True)
@@ -392,9 +404,21 @@ def cmd_chunk(a):
             cid = f'{l1}_c{i // a.size + 1:03d}'
             with open(os.path.join(outdir, f'{cid}.jsonl'), 'w', encoding='utf-8') as fh:
                 for it in part:
-                    fh.write(json.dumps({k2: it[k2] for k2 in ('seq', 'component', 'label', 'definition', 'reason')},
-                                        ensure_ascii=False) + '\n')
+                    row_out = {k2: it[k2] for k2 in ('seq', 'component', 'label', 'definition', 'reason')}
+                    cq = QG.clean_question(it.get('question'), max_chars=250)
+                    if cq:
+                        row_out['question'] = cq
+                    if l1 in ('S9', 'S11') and it.get('final_answer') is not None:
+                        ap = QG.make_answer_preview(it.get('final_answer'))
+                        if ap:
+                            row_out['answer_preview'] = ap
+                            row_out['answer_len'] = len(QG.strip_surrogates(it.get('final_answer')).strip())
+                    if it.get('rerouted_from'):
+                        row_out['rerouted_from'] = it['rerouted_from']
+                    fh.write(json.dumps(row_out, ensure_ascii=False) + '\n')
             manifest.append({'chunk': cid, 'l1': l1, 'n': len(part), 'seqs': [x['seq'] for x in part]})
+    if rerouted_cnt:
+        print(f'causal pre-reroute: {rerouted_cnt} items')
     # 分片 id 必须唯一：旧版用 f'{l1}{序号:02d}'，S1 的第 101 片会和 S11 的第 1 片撞成 S1101，
     # 后写的覆盖先写的（2026-11-09 AIME fast 就因此丢了 200 条判定，finish 断言失败）
     ids = [m['chunk'] for m in manifest]
@@ -693,7 +717,9 @@ def write_brief(t, out):
     m, root = t['meta'], t['tree']
     inv, _, _ = taxonomy()
     leaves = [l3 for l1 in root['children'] for l2 in l1['children'] for l3 in l2['children']]
-    ranked = sorted([x for x in leaves if not x.get('low_sample')], key=lambda x: -x['sessions'])[:3]
+    biz_leaves = [l3 for l1 in root['children'] if l1['id'] != 'S13' for l2 in l1['children'] for l3 in l2['children']]
+    ranked_pool = biz_leaves if biz_leaves else leaves
+    ranked = sorted([x for x in ranked_pool if not x.get('low_sample')], key=lambda x: -x['sessions'])[:3]
     low = [x for x in leaves if x.get('low_sample')]
     L = ['# 这批问题，最该先修什么', '',
          f"> 数据：{m['total_items']:,} 条问题，来自 {m['total_sessions']:,} 个会话"
@@ -710,6 +736,18 @@ def write_brief(t, out):
               f"- **一个真实例子**：{sample.get('label', '')}",
               f"- **该谁修**：{owner}",
               f"- **占全部条目**：{l3['share']:.1%}；同一会话只计 1 次。", '']
+    s13_node = next((x for x in root['children'] if x.get('id') == 'S13' and x.get('count', 0) > 0), None)
+    if s13_node:
+        s13_leaves = sorted(
+            [l3 for l2 in s13_node['children'] for l3 in l2['children']],
+            key=lambda x: -x['sessions'],
+        )
+        L += ['## 异常生成隔离（答案未正常生成）', '',
+              f"> 以下 {s13_node['count']:,} 条（{s13_node['sessions']:,} 个会话，占全量 {s13_node['share']:.1%}）"
+              "已在 trace 粒度前置隔离，不参与上方正常业务迭代排名。", '']
+        for s13_l3 in s13_leaves:
+            L.append(f"- **{s13_l3['name']}**（{s13_l3['sessions']:,} 会话 / {s13_l3['count']:,} 条）：{s13_l3.get('plain', '')}")
+        L.append('')
     parent = {}
     for l1 in root['children']:
         for l2 in l1['children']:

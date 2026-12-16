@@ -20,12 +20,14 @@ from __future__ import annotations
 
 import argparse
 import collections
+import concurrent.futures
 import datetime
 import fcntl
 import glob
 import hashlib
 import json
 import os
+import random
 import shutil
 import signal
 import socket
@@ -46,6 +48,7 @@ if HERE not in sys.path:
 import classify as CL  # noqa: E402
 import cluster as C  # noqa: E402
 import l4_registry  # noqa: E402
+import qa_guard as QG  # noqa: E402
 
 DATA_CORE_PREFIX = "/api/v1/data-core"
 DEFAULT_PG_CORE_PATH = os.environ.get("PG_DATA_CORE_PATH", "/opt/pg_data_core")
@@ -728,6 +731,145 @@ class PGBackend:
                 for row in cur:
                     yield dict(row)
 
+    def max_biz_day_ro(self, model: str) -> str:
+        """查询某模型最新 biz_day（YYYY-MM-DD），供 --days N 窗口计算。"""
+        with self.connect_ro("aime_cluster_max_day") as conn:
+            row = conn.execute(
+                "SELECT MAX(biz_day) AS max_day FROM public.eval_problems WHERE model = %s",
+                (model,),
+            ).fetchone()
+        md = row["max_day"] if row else None
+        return fmt_date_str(md)
+
+    def lookup_input_blobs_ro(self, input_ids: list[int]) -> dict[int, tuple[str, int, int]]:
+        """按 input_id 批量查询 eval_inputs 原始输入 Zstd 块位置 (rel_path, offset, len)。"""
+        if not input_ids or not hasattr(self, "connect_ro"):
+            return {}
+        uniq = sorted({int(x) for x in input_ids if x is not None})
+        out: dict[int, tuple[str, int, int]] = {}
+        with self.connect_ro("aime_cluster_input_blobs") as conn:
+            for i in range(0, len(uniq), 2000):
+                batch = uniq[i : i + 2000]
+                rows = conn.execute(
+                    """
+                    SELECT i.input_id, pf.rel_path, i.input_offset, i.input_len
+                    FROM public.eval_inputs i
+                    JOIN public.pack_files pf ON pf.file_id = i.input_file_id
+                    WHERE i.input_id = ANY(%s)
+                      AND i.has_input_blob = TRUE
+                      AND i.input_offset IS NOT NULL
+                      AND i.input_len IS NOT NULL
+                    """,
+                    (batch,),
+                ).fetchall()
+                for r in rows:
+                    out[int(r["input_id"])] = (str(r["rel_path"]), int(r["input_offset"]), int(r["input_len"]))
+        return out
+
+    def iter_traces_for_s13(self, model: str, *, since_day: str = "", itersize: int = 5000):
+        """流式遍历某模型最新有效 trace（直读 eval_inputs Zstd 原始包抽提 final_answer，免表迁移）。"""
+        where_extra = " AND p.biz_day >= %s" if since_day else ""
+        params: list[Any] = [model]
+        if since_day:
+            params.append(since_day)
+        sql = f"""
+            SELECT
+                o.output_id, i.input_id, i.trace_id, i.question_text, i.session_id,
+                i.has_input_blob, i.input_offset, i.input_len, pf.rel_path AS input_rel,
+                p.problem_id, p.cluster_code, p.component, p.label
+            FROM public.eval_problems p
+            JOIN public.eval_outputs o ON o.output_id = p.output_id AND o.is_latest = TRUE
+            JOIN public.eval_inputs i ON i.input_id = p.input_id AND NOT i.is_deleted
+            LEFT JOIN public.pack_files pf ON pf.file_id = i.input_file_id
+            WHERE p.model = %s{where_extra}
+            ORDER BY o.output_id ASC, p.problem_id ASC
+        """
+
+        def _finalize_bucket(b: dict[str, Any]) -> dict[str, Any]:
+            probs = b["problems"]
+            if all(str(p.get("cluster_code") or "").startswith("S13.") for p in probs):
+                b["final_answer"] = None
+                return b
+            rel, off, ln = b.pop("_blob")
+            if rel and off is not None and ln:
+                try:
+                    doc = self.pread_attr(str(rel), int(off), int(ln))
+                    b["final_answer"] = QG.extract_final_answer_from_trace_doc(doc)
+                except Exception:
+                    b["final_answer"] = None
+            else:
+                b["final_answer"] = None
+            return b
+
+        with self.connect_ro("aime_cluster_s13_backfill") as conn:
+            with conn.cursor(name=f"s13_{model}_{os.getpid()}") as cur:
+                cur.itersize = itersize
+                cur.execute(sql, tuple(params))
+                cur_oid = None
+                bucket: dict[str, Any] | None = None
+                for row in cur:
+                    d = dict(row)
+                    oid = int(d["output_id"])
+                    if oid != cur_oid:
+                        if bucket is not None:
+                            yield _finalize_bucket(bucket)
+                        cur_oid = oid
+                        tid = C.clean(d.get("trace_id"))
+                        bucket = {
+                            "trace_id": tid,
+                            "question": C.clean(d.get("question_text")),
+                            "session_id": C.usable_sid(d.get("session_id")) or tid,
+                            "finish_reason": "",
+                            "_blob": (
+                                d.get("input_rel") if d.get("has_input_blob") else None,
+                                d.get("input_offset"),
+                                d.get("input_len"),
+                            ),
+                            "problems": [],
+                        }
+                    assert bucket is not None
+                    bucket["problems"].append(
+                        {
+                            "problem_id": int(d["problem_id"]),
+                            "cluster_code": C.clean(d.get("cluster_code")),
+                            "component": C.clean(d.get("component")),
+                            "label": C.clean(d.get("label")),
+                        }
+                    )
+                if bucket is not None:
+                    yield _finalize_bucket(bucket)
+
+    def lookup_trace_problems_ro(self, model: str, trace_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+        """按 trace_id 批量查询最新有效 eval_problems（用于 --answers-jsonl 离线回刷映射 problem_id）。"""
+        if not trace_ids or not hasattr(self, "connect_ro"):
+            return {}
+        out: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+        with self.connect_ro("aime_cluster_s13_lookup") as conn:
+            for i in range(0, len(trace_ids), 2000):
+                batch = trace_ids[i : i + 2000]
+                rows = conn.execute(
+                    """
+                    SELECT i.trace_id, p.problem_id, p.cluster_code, p.component, p.label
+                    FROM public.eval_problems p
+                    JOIN public.eval_outputs o ON o.output_id = p.output_id AND o.is_latest = TRUE
+                    JOIN public.eval_inputs i ON i.input_id = p.input_id AND NOT i.is_deleted
+                    WHERE p.model = %s AND i.trace_id = ANY(%s)
+                    ORDER BY p.problem_id ASC
+                    """,
+                    (model, batch),
+                ).fetchall()
+                for r in rows:
+                    d = dict(r)
+                    out[C.clean(d.get("trace_id"))].append(
+                        {
+                            "problem_id": int(d["problem_id"]),
+                            "cluster_code": C.clean(d.get("cluster_code")),
+                            "component": C.clean(d.get("component")),
+                            "label": C.clean(d.get("label")),
+                        }
+                    )
+        return dict(out)
+
 
 # ---------------------------------------------------------------- prepare delta workdir
 def hydrate_claimed_rows(rows: list[dict[str, Any]], backend: PGBackend) -> dict[int, dict[str, Any]]:
@@ -746,11 +888,39 @@ def hydrate_claimed_rows(rows: list[dict[str, Any]], backend: PGBackend) -> dict
     return hydrated
 
 
+def hydrate_final_answers_ro(rows: list[dict[str, Any]], backend: PGBackend) -> dict[int, str]:
+    """当 claim payload 未自带 final_answer 时，同机经本地 RO PG + Zstd pread 补齐原始终稿（失败则静默跳过）。"""
+    if not hasattr(backend, "lookup_input_blobs_ro") or not hasattr(backend, "pread_attr"):
+        return {}
+    need_iids = sorted({
+        int(r["input_id"])
+        for r in rows
+        if r.get("input_id") is not None and "final_answer" not in r
+    })
+    if not need_iids:
+        return {}
+    try:
+        blobs = backend.lookup_input_blobs_ro(need_iids)
+    except Exception:
+        return {}
+    out: dict[int, str] = {}
+    for iid, (rel, off, ln) in blobs.items():
+        try:
+            doc = backend.pread_attr(rel, off, ln)
+            fa = QG.extract_final_answer_from_trace_doc(doc)
+            if fa is not None:
+                out[iid] = fa
+        except Exception:
+            continue
+    return out
+
+
 def build_delta_items(
     rows: list[dict[str, Any]],
     hydrated: dict[int, dict[str, Any]],
     *,
     channel: str = "aime",
+    final_answers: dict[int, str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """把 claim 返回行 + 文本明细转换成标准 items 列表，并隔离未登记组件。"""
     cmap = C.component_map()
@@ -788,8 +958,11 @@ def build_delta_items(
         question = C.clean(r.get("question_text"))
         batch_id = C.clean(r.get("batch_id")) or biz_day
         cid = C.clean(r.get("case_id")) or tid
-        valid_items.append(
-            {
+        raw_fa = r["final_answer"] if "final_answer" in r else prob.get("final_answer")
+        if raw_fa is None and final_answers and r.get("input_id") is not None:
+            raw_fa = final_answers.get(int(r["input_id"]))
+        finish_reason = C.clean(r.get("finish_reason") or prob.get("finish_reason"))
+        item_rec = {
                 "seq": pid,
                 "problem_id": pid,
                 "date": biz_day,
@@ -820,8 +993,103 @@ def build_delta_items(
                 "reason": C.clean(prob.get("reason")),
                 "evidence": C.clean(prob.get("evidence")),
             }
-        )
+        if raw_fa is not None:
+            item_rec["final_answer"] = raw_fa
+            if finish_reason:
+                item_rec["finish_reason"] = finish_reason
+        valid_items.append(item_rec)
     return valid_items, unregistered
+
+
+def _extract_response_text(resp: dict[str, Any]) -> str:
+    text = ""
+    for o in resp.get("output") or []:
+        for c in o.get("content") or []:
+            if c.get("type") == "output_text":
+                text += c.get("text", "")
+    return text
+
+
+def intercept_s13_items(
+    valid_items: list[dict[str, Any]],
+    *,
+    gateway_checker=CL.healthy_gateways,
+    gw_verified: bool = False,
+    gateways: list[str] | None = None,
+    enable_gray_llm: bool = True,
+    s13_llm_caller=None,
+) -> tuple[dict[int, tuple[str, bool]], list[dict[str, Any]], dict[str, int], bool, list[str], bool]:
+    """Trace-level S13 abnormal-answer interception (L1 zero-LLM rules + L2 gray-zone LLM verify)."""
+    stats = {"l1_traces": 0, "l2_traces": 0, "gray_traces": 0, "intercepted_items": 0}
+    guard_on = os.environ.get("CLUSTER_S13_GUARD", "1").strip().lower() not in ("0", "false", "no")
+    if not guard_on or not valid_items:
+        return {}, list(valid_items), stats, False, gw_verified, list(gateways or [])
+
+    if not any("final_answer" in it and it.get("final_answer") is not None for it in valid_items):
+        return {}, list(valid_items), stats, False, gw_verified, list(gateways or [])
+
+    by_trace: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    for it in valid_items:
+        by_trace[it["trace_id"]].append(it)
+
+    s13_assign: dict[int, tuple[str, bool]] = {}
+    intercepted_tids: set[str] = set()
+    gray_traces: list[dict[str, Any]] = []
+
+    for tid, grp in by_trace.items():
+        fa = next((x.get("final_answer") for x in grp if x.get("final_answer") is not None), None)
+        if fa is None:
+            continue
+        fr = next((x.get("finish_reason", "") for x in grp if x.get("finish_reason")), "")
+        q = next((x.get("question", "") for x in grp if x.get("question")), "")
+        res = QG.rule_check_trace(q, fa, finish_reason=fr, attr_items=grp)
+        if res["decision"] == "hit":
+            intercepted_tids.add(tid)
+            stats["l1_traces"] += 1
+            for x in grp:
+                s13_assign[int(x["problem_id"])] = (res["path"], bool(res["edge"]))
+        elif res["decision"] == "gray":
+            m = res["metrics"]
+            gray_traces.append(
+                {
+                    "trace_id": tid,
+                    "question": q,
+                    "answer_preview": m["answer_preview"],
+                    "raw_len": m["raw_len"],
+                    "effective_len": m["effective_len"],
+                    "finish_reason": m["finish_reason"],
+                    "attr_clues": " || ".join(
+                        f"{x.get('label', '')}: {str(x.get('definition') or '')[:120]}" for x in grp[:3]
+                    ),
+                }
+            )
+
+    stats["gray_traces"] = len(gray_traces)
+    active_gws = list(gateways or [])
+    if gray_traces and enable_gray_llm:
+        if s13_llm_caller is None:
+            if not gw_verified:
+                active_gws = gateway_checker()
+                if not active_gws:
+                    return {}, list(valid_items), stats, True, False, []
+                gw_verified = True
+            call_text_fn = lambda p: _extract_response_text(CL.call(active_gws, p))
+        else:
+            call_text_fn = s13_llm_caller
+
+        prompt_path = os.path.join(ROOT, "prompts", "07_s13_verify.md")
+        prompt_tpl = open(prompt_path, encoding="utf-8").read() if os.path.isfile(prompt_path) else ""
+        if prompt_tpl:
+            gray_hits = QG.verify_gray_traces_llm(gray_traces, call_text_fn, prompt_tpl)
+            for tid, (path, is_edge) in gray_hits.items():
+                intercepted_tids.add(tid)
+                stats["l2_traces"] += 1
+                for x in by_trace[tid]:
+                    s13_assign[int(x["problem_id"])] = (path, bool(is_edge))
+
+    normal_items = [it for it in valid_items if it["trace_id"] not in intercepted_tids]
+    stats["intercepted_items"] = len(s13_assign)
+    return s13_assign, normal_items, stats, False, gw_verified, active_gws
 
 
 def write_delta_workdir(work_dir: str, items: list[dict[str, Any]], chunk_size: int = 60) -> int:
@@ -1791,6 +2059,7 @@ def run_incremental_model(
     classify_runner=run_classify_subprocess,
     l4_runner=run_l4_subprocess,
     gateway_checker=CL.healthy_gateways,
+    s13_llm_caller=None,
 ) -> dict[str, Any]:
     """全 HTTP 租约驱动的单模型增量聚类：claim(l3) → fail(unregistered) → L3+L4 → bind → 自动发版检查。"""
     t0 = time.monotonic()
@@ -1836,6 +2105,8 @@ def run_incremental_model(
     total_failed_rows = 0
     total_classified = 0
     total_l4_upgraded = 0
+    total_s13_items = 0
+    total_s13_traces = 0
     total_bound = 0
     total_changes = 0
     all_unregistered: list[dict[str, Any]] = []
@@ -1843,6 +2114,7 @@ def run_incremental_model(
     partial_issue = False
     blocked = False
     gw_verified = False
+    gateways_cache: list[str] = []
 
     max_total = int(limit) if limit and limit > 0 else 0
     per_claim = max(1, min(int(claim_batch_size), 2000))
@@ -1884,7 +2156,8 @@ def run_incremental_model(
                 f"（include_payload={include_payload}，lease={lease_seconds}s）"
             )
             hydrated = hydrate_claimed_rows(rows, backend)
-            valid_items, unregistered = build_delta_items(rows, hydrated, channel="aime")
+            final_answers = hydrate_final_answers_ro(rows, backend)
+            valid_items, unregistered = build_delta_items(rows, hydrated, channel="aime", final_answers=final_answers)
 
             # 1. 未登记组件毒丸立即显式上报 clusters/fail(status="unregistered") 隔离
             if unregistered:
@@ -1919,114 +2192,144 @@ def run_incremental_model(
                 continue
 
             total_valid += len(valid_items)
-            # 2. 有真实待归类条目才探活归类网关；不可达则立刻无损退租(pending)
-            if not gw_verified:
-                gateways = gateway_checker()
-                if not gateways:
-                    print("  BLOCKED 归类网关全部不可达，释放当前批次租约回 pending", file=sys.stderr)
-                    _release_in_flight(backend, wid, in_flight, "gateway blocked")
-                    in_flight.clear()
-                    blocked = True
-                    break
-                gw_verified = True
-
-            delta_dir = os.path.join(ROOT, "runs", "_pg_delta", model)
-            n_chunks = write_delta_workdir(delta_dir, valid_items, chunk_size=chunk_size)
-            print(f"  合法待归类 {len(valid_items)} 条 -> {n_chunks} 片（chunk_size={chunk_size}）")
-
-            cls_rc = classify_runner(delta_dir, concurrency, repair_log)
-            unresolved_map: dict[int, dict[str, Any]] = {}
-            if cls_rc != 0:
-                partial_issue = True
-                unresolved_map = collect_unresolved_details(delta_dir)
-                saved = archive_unresolved_files(delta_dir, model)
+            # 1b. Trace-level S13 异常生成前置拦截（L1 规则 + L2 灰区核验）
+            s13_assign, normal_items, s13_stats, s13_blocked, gw_verified, gateways_cache = intercept_s13_items(
+                valid_items,
+                gateway_checker=gateway_checker,
+                gw_verified=gw_verified,
+                gateways=gateways_cache,
+                enable_gray_llm=True,
+                s13_llm_caller=s13_llm_caller,
+            )
+            if s13_blocked:
+                print("  BLOCKED 归类网关全部不可达（S13 灰区核验），释放当前批次租约回 pending", file=sys.stderr)
+                _release_in_flight(backend, wid, in_flight, "gateway blocked")
+                in_flight.clear()
+                blocked = True
+                break
+            if s13_assign:
+                total_s13_items += s13_stats["intercepted_items"]
+                total_s13_traces += s13_stats["l1_traces"] + s13_stats["l2_traces"]
                 print(
-                    f"  WARN classify 返回 rc={cls_rc}（已留痕 {len(saved)} 份，失败条目将上报 clusters/fail，其余合法分片继续回填）",
-                    file=sys.stderr,
+                    f"  S13 前置拦截：{s13_stats['intercepted_items']} 条 / "
+                    f"{s13_stats['l1_traces'] + s13_stats['l2_traces']} traces"
+                    f"（L1规则={s13_stats['l1_traces']}, L2灰区确认={s13_stats['l2_traces']}）"
                 )
 
-            valid_pids = {int(it["problem_id"]) for it in valid_items}
             item_by_pid = {int(it["problem_id"]): it for it in valid_items}
-            l3_map = collect_l3_assignments(delta_dir, valid_pids, valid_l3)
+            l3_map: dict[int, tuple[str, bool]] = {}
+            l4_overlay: dict[int, tuple[str, bool]] = {}
 
-            # 3. 分类失败条目细分上报：明确缺叶 nofit -> max_attempts=1 立即隔离；瞬时异常 -> max_attempts=3 自动重试
-            missing_pids = sorted(valid_pids - set(l3_map))
-            if missing_pids:
-                partial_issue = True
-                total_failed_rows += len(missing_pids)
-                fail_items = []
-                for pid in missing_pids:
-                    urec = unresolved_map.get(pid) or {}
-                    if urec.get("repair") == "none":
-                        fail_items.append(
-                            {
-                                "problem_id": pid,
-                                "status": "failed",
-                                "max_attempts": 1,
-                                "error": f"missing_leaf(nofit): model_path={urec.get('model_path', '')} {urec.get('error', '')}"[:500],
-                            }
-                        )
+            if normal_items:
+                # 2. 有待走常规 L3 归类条目才探活归类网关；不可达则立刻无损退租(pending)
+                if not gw_verified:
+                    gateways_cache = gateway_checker()
+                    if not gateways_cache:
+                        print("  BLOCKED 归类网关全部不可达，释放当前批次租约回 pending", file=sys.stderr)
+                        _release_in_flight(backend, wid, in_flight, "gateway blocked")
+                        in_flight.clear()
+                        blocked = True
+                        break
+                    gw_verified = True
+
+                delta_dir = os.path.join(ROOT, "runs", "_pg_delta", model)
+                n_chunks = write_delta_workdir(delta_dir, normal_items, chunk_size=chunk_size)
+                print(f"  合法待归类 {len(normal_items)} 条 -> {n_chunks} 片（chunk_size={chunk_size}）")
+
+                cls_rc = classify_runner(delta_dir, concurrency, repair_log)
+                unresolved_map: dict[int, dict[str, Any]] = {}
+                if cls_rc != 0:
+                    partial_issue = True
+                    unresolved_map = collect_unresolved_details(delta_dir)
+                    saved = archive_unresolved_files(delta_dir, model)
+                    print(
+                        f"  WARN classify 返回 rc={cls_rc}（已留痕 {len(saved)} 份，失败条目将上报 clusters/fail，其余合法分片继续回填）",
+                        file=sys.stderr,
+                    )
+
+                normal_pids = {int(it["problem_id"]) for it in normal_items}
+                l3_map = collect_l3_assignments(delta_dir, normal_pids, valid_l3)
+
+                # 3. 分类失败条目细分上报：明确缺叶 nofit -> max_attempts=1 立即隔离；瞬时异常 -> max_attempts=3 自动重试
+                missing_pids = sorted(normal_pids - set(l3_map))
+                if missing_pids:
+                    partial_issue = True
+                    total_failed_rows += len(missing_pids)
+                    fail_items = []
+                    for pid in missing_pids:
+                        urec = unresolved_map.get(pid) or {}
+                        if urec.get("repair") == "none":
+                            fail_items.append(
+                                {
+                                    "problem_id": pid,
+                                    "status": "failed",
+                                    "max_attempts": 1,
+                                    "error": f"missing_leaf(nofit): model_path={urec.get('model_path', '')} {urec.get('error', '')}"[:500],
+                                }
+                            )
+                        else:
+                            fail_items.append(
+                                {
+                                    "problem_id": pid,
+                                    "status": "failed",
+                                    "max_attempts": 3,
+                                    "error": str(urec.get("error") or "classify chunk failed")[:500],
+                                }
+                            )
+                    if not no_bind:
+                        backend.fail_clusters(wid, fail_items)
+                        in_flight -= set(missing_pids)
+                        print(f"  WARN {len(missing_pids)} 条未获合法 L3 判定 -> 已上报 clusters/fail", file=sys.stderr)
                     else:
-                        fail_items.append(
-                            {
-                                "problem_id": pid,
-                                "status": "failed",
-                                "max_attempts": 3,
-                                "error": str(urec.get("error") or "classify chunk failed")[:500],
-                            }
-                        )
-                if not no_bind:
-                    backend.fail_clusters(wid, fail_items)
-                    in_flight -= set(missing_pids)
-                    print(f"  WARN {len(missing_pids)} 条未获合法 L3 判定 -> 已上报 clusters/fail", file=sys.stderr)
-                else:
-                    print(f"  WARN {len(missing_pids)} 条未获合法 L3 判定 -> [--no-bind] 跳过上报", file=sys.stderr)
+                        print(f"  WARN {len(missing_pids)} 条未获合法 L3 判定 -> [--no-bind] 跳过上报", file=sys.stderr)
 
-            if not l3_map:
+                # 4. L4 下钻（仅命中目标父叶的条目）
+                l4_hits = [pid for pid, (path, _) in l3_map.items() if path in l4_target_set]
+                if l4_hits and active_l4_leaves:
+                    print(f"  L4 下钻：命中 {len(l4_hits)} 条 -> 调 l4_apply.py（并发 {concurrency}）")
+                    l4_rc = l4_runner(delta_dir, ",".join(active_l4_leaves), concurrency, force=False)
+                    if l4_rc != 0:
+                        print(f"  WARN l4_apply 返回 rc={l4_rc}，未成功下钻条目暂以 3 段路径回填", file=sys.stderr)
+                    l4_overlay = collect_l4_overlay(delta_dir, normal_pids, valid_l4)
+                    total_l4_upgraded += len(l4_overlay)
+                    print(f"  L4 覆盖：{len(l4_overlay)}/{len(l4_hits)} 条升至 4 段")
+                    if not no_bind:
+                        unfit_map = collect_l4_unfit(delta_dir, normal_pids, valid_l4)
+                        if unfit_map:
+                            unfit_recs = []
+                            for upid, upath in sorted(unfit_map.items()):
+                                uit = item_by_pid.get(upid) or {}
+                                unfit_recs.append(
+                                    {
+                                        "problem_id": upid,
+                                        "model": model,
+                                        "leaf": ".".join(upath.split(".")[:3]),
+                                        "assigned_path": upath,
+                                        "session_id": uit.get("session_id") or "",
+                                        "component": uit.get("component") or "",
+                                        "label": uit.get("label") or "",
+                                        "definition": uit.get("definition") or "",
+                                        "reason": uit.get("reason") or "",
+                                    }
+                                )
+                            l4_registry.append_unfit_candidates(unfit_recs, data_root=backend.data_root)
+                            print(f"  L4 装不下信号：记录 {len(unfit_recs)} 条候选样本至 l4_unfit_candidates.jsonl")
+            else:
+                delta_dir = None
+
+            final_assign: dict[int, tuple[str, bool]] = dict(s13_assign)
+            final_assign.update(l3_map)
+            for pid, (l4_path, l4_edge) in l4_overlay.items():
+                if pid in final_assign:
+                    final_assign[pid] = (l4_path, bool(final_assign[pid][1] or l4_edge))
+
+            if not final_assign:
                 if no_bind and in_flight:
                     _release_in_flight(backend, wid, in_flight, "no-bind release")
                     in_flight.clear()
                 if no_bind or len(rows) < want:
                     break
                 continue
-
-            # 4. L4 下钻（仅命中目标父叶的条目）
-            l4_hits = [pid for pid, (path, _) in l3_map.items() if path in l4_target_set]
-            l4_overlay: dict[int, tuple[str, bool]] = {}
-            if l4_hits and active_l4_leaves:
-                print(f"  L4 下钻：命中 {len(l4_hits)} 条 -> 调 l4_apply.py（并发 {concurrency}）")
-                l4_rc = l4_runner(delta_dir, ",".join(active_l4_leaves), concurrency, force=False)
-                if l4_rc != 0:
-                    print(f"  WARN l4_apply 返回 rc={l4_rc}，未成功下钻条目暂以 3 段路径回填", file=sys.stderr)
-                l4_overlay = collect_l4_overlay(delta_dir, valid_pids, valid_l4)
-                total_l4_upgraded += len(l4_overlay)
-                print(f"  L4 覆盖：{len(l4_overlay)}/{len(l4_hits)} 条升至 4 段")
-                if not no_bind:
-                    unfit_map = collect_l4_unfit(delta_dir, valid_pids, valid_l4)
-                    if unfit_map:
-                        unfit_recs = []
-                        for upid, upath in sorted(unfit_map.items()):
-                            uit = item_by_pid.get(upid) or {}
-                            unfit_recs.append(
-                                {
-                                    "problem_id": upid,
-                                    "model": model,
-                                    "leaf": ".".join(upath.split(".")[:3]),
-                                    "assigned_path": upath,
-                                    "session_id": uit.get("session_id") or "",
-                                    "component": uit.get("component") or "",
-                                    "label": uit.get("label") or "",
-                                    "definition": uit.get("definition") or "",
-                                    "reason": uit.get("reason") or "",
-                                }
-                            )
-                        l4_registry.append_unfit_candidates(unfit_recs, data_root=backend.data_root)
-                        print(f"  L4 装不下信号：记录 {len(unfit_recs)} 条候选样本至 l4_unfit_candidates.jsonl")
-
-            final_assign: dict[int, tuple[str, bool]] = dict(l3_map)
-            for pid, (l4_path, l4_edge) in l4_overlay.items():
-                if pid in final_assign:
-                    final_assign[pid] = (l4_path, bool(final_assign[pid][1] or l4_edge))
 
             bindings: list[dict[str, Any]] = []
             max_cutoff = ""
@@ -2069,7 +2372,7 @@ def run_incremental_model(
                     f"  回填 PG：提交 {len(bindings)} 条 -> updated={bind_stats['updated']}, "
                     f"changes_emitted={bind_stats['changes_emitted']}, cutoff={max_cutoff or '-'}"
                 )
-                if not partial_issue:
+                if delta_dir and not partial_issue:
                     shutil.rmtree(delta_dir, ignore_errors=True)
 
             if no_bind or len(rows) < want:
@@ -2159,6 +2462,9 @@ def run_incremental_model(
         row_ledger["unregistered"] = total_unregistered
     if total_failed_rows:
         row_ledger["failed"] = total_failed_rows
+    if total_s13_items:
+        row_ledger["s13_items"] = total_s13_items
+        row_ledger["s13_traces"] = total_s13_traces
     append_ledger(row_ledger)
 
     return {
@@ -2169,6 +2475,8 @@ def run_incremental_model(
         "unregistered": total_unregistered,
         "failed": total_failed_rows,
         "classified": total_classified,
+        "s13_traces": total_s13_traces,
+        "s13_items": total_s13_items,
         "l4_upgraded": total_l4_upgraded,
         "bound": total_bound,
         "changes_emitted": total_changes,
@@ -2779,6 +3087,435 @@ def cmd_rollback_l4(args: argparse.Namespace) -> int:
         lock.close()
 
 
+def run_rollback_s13_model(
+    backend: PGBackend,
+    model: str,
+    backup_jsonl: str,
+    *,
+    bind_batch_size: int = 500,
+    publish: bool = False,
+) -> dict[str, Any]:
+    """根据 backfill-s13 生成的备份 JSONL，将 problem_id 恢复到回刷前的 cluster_code。"""
+    if not os.path.isfile(backup_jsonl):
+        raise FileNotFoundError(f"backup_jsonl not found: {backup_jsonl}")
+    leaf_tags = C.jload(os.path.join(ROOT, "taxonomy", "leaf_tags.json"), {}) or {}
+    seen_pids: set[int] = set()
+    total_rows = 0
+    skipped_empty = 0
+    bindings: list[dict[str, Any]] = []
+    with open(backup_jsonl, encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            total_rows += 1
+            pid = int(row["problem_id"])
+            if pid in seen_pids:
+                continue
+            seen_pids.add(pid)
+            prev_code = str(row.get("prev_cluster_code") or "").strip()
+            if not prev_code:
+                skipped_empty += 1
+                continue
+            l3_prefix = ".".join(prev_code.split(".")[:3])
+            tags = leaf_tags.get(prev_code) or leaf_tags.get(l3_prefix) or []
+            bindings.append(
+                {
+                    "problem_id": pid,
+                    "cluster_code": prev_code,
+                    "is_edge": False,
+                    "tags": tags,
+                }
+            )
+    bound_updated = 0
+    published = False
+    if bindings:
+        cur_tree = backend.current_tree_info(model, include_nodes=False)
+        tree_id = int(cur_tree["tree_id"]) if cur_tree else None
+        res = backend.bind_clusters(
+            bindings,
+            tree_id=tree_id,
+            cluster_version=pipeline_version(),
+            batch_size=bind_batch_size,
+        )
+        bound_updated = int(res.get("updated") or 0)
+        if publish:
+            publish_model(backend, model, reason=f"rollback-s13:{len(bindings)}")
+            published = True
+    return {
+        "model": model,
+        "backup_jsonl": backup_jsonl,
+        "total_rows": total_rows,
+        "restored_bindings": len(bindings),
+        "skipped_empty": skipped_empty,
+        "bound_updated": bound_updated,
+        "published": published,
+    }
+
+
+def cmd_rollback_s13(args: argparse.Namespace) -> int:
+    lock = acquire_lock()
+    if lock is None:
+        print("另一批聚类正在运行，本次跳过（锁 runs/.lock）")
+        return 0
+    try:
+        backend = _make_backend(args)
+        res = run_rollback_s13_model(
+            backend,
+            args.model,
+            args.backup_jsonl,
+            bind_batch_size=args.bind_batch_size,
+            publish=args.publish,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    finally:
+        lock.close()
+
+
+def _iter_traces_from_answers_jsonl(
+    backend: PGBackend,
+    model: str,
+    jsonl_path: str,
+) -> list[dict[str, Any]]:
+    """从离线 JSONL（trace_id, question, final_answer, finish_reason, 可选 problem_ids/problems）加载回刷输入。"""
+    rows: list[dict[str, Any]] = []
+    need_lookup: list[str] = []
+    with open(jsonl_path, encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            if rec.get("model") and rec["model"] != model:
+                continue
+            tid = C.clean(rec.get("trace_id"))
+            if not tid:
+                continue
+            probs = rec.get("problems")
+            if probs is None and isinstance(rec.get("problem_ids"), list):
+                probs = [{"problem_id": int(pid), "cluster_code": "", "component": "", "label": ""} for pid in rec["problem_ids"]]
+            item = {
+                "trace_id": tid,
+                "question": C.clean(rec.get("question") or rec.get("question_text")),
+                "final_answer": rec.get("final_answer"),
+                "finish_reason": C.clean(rec.get("finish_reason")),
+                "problems": list(probs or []),
+            }
+            if not item["problems"]:
+                need_lookup.append(tid)
+            rows.append(item)
+    if need_lookup and hasattr(backend, "lookup_trace_problems_ro"):
+        try:
+            mapped = backend.lookup_trace_problems_ro(model, need_lookup)
+        except Exception:
+            mapped = {}
+        for item in rows:
+            if not item["problems"]:
+                item["problems"] = mapped.get(item["trace_id"], [])
+    return rows
+
+
+def run_backfill_s13_model(
+    backend: PGBackend,
+    model: str,
+    *,
+    limit: int = 0,
+    days: int = 0,
+    since: str = "",
+    concurrency: int = 4,
+    sample_per_leaf: int = 30,
+    answers_jsonl: str = "",
+    with_llm_gray: bool = False,
+    apply: bool = False,
+    bind_batch_size: int = 500,
+    publish: bool = False,
+    report_out: str = "",
+    s13_llm_caller=None,
+    gateway_checker=CL.healthy_gateways,
+) -> dict[str, Any]:
+    """存量 S13 定向干跑抽检与批量回刷：默认仅 dry-run 产出每叶统计与抽样报告，加 --apply 才写库。"""
+    ver = pipeline_version()
+    leaf_tags = C.jload(os.path.join(ROOT, "taxonomy", "leaf_tags.json"), {}) or {}
+    inv, _, _ = C.taxonomy()
+    leaf_names = {n["id"]: n["name"] for n in inv["nodes"]}
+
+    effective_since = str(since or "").strip()
+    if not effective_since and days > 0 and not answers_jsonl:
+        max_d = backend.max_biz_day_ro(model) if hasattr(backend, "max_biz_day_ro") else ""
+        base_dt = (
+            datetime.date.fromisoformat(max_d[:10])
+            if max_d and len(max_d) >= 10
+            else now_local().date()
+        )
+        effective_since = (base_dt - datetime.timedelta(days=max(0, int(days) - 1))).isoformat()
+
+    print(
+        f"\n=== {model} (backfill-s13: mode={'apply' if apply else 'dry_run'}, "
+        f"since={effective_since or 'ALL'}, with_llm_gray={with_llm_gray}) ==="
+    )
+
+    trace_iter = (
+        _iter_traces_from_answers_jsonl(backend, model, answers_jsonl)
+        if answers_jsonl
+        else backend.iter_traces_for_s13(model, since_day=effective_since)
+    )
+
+    scanned = 0
+    skipped_already_s13 = 0
+    l1_hits = 0
+    l2_hits = 0
+    gray_traces: list[dict[str, Any]] = []
+    gray_by_tid: dict[str, dict[str, Any]] = {}
+    hit_by_leaf_traces: collections.Counter[str] = collections.Counter()
+    hit_by_leaf_problems: collections.Counter[str] = collections.Counter()
+    samples_by_leaf: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    seen_by_leaf: dict[str, int] = collections.Counter()
+    hit_bindings: list[dict[str, Any]] = []
+    backup_rows: list[dict[str, Any]] = []
+    rng = random.Random(42)
+
+    def _record_hit(tr: dict[str, Any], path: str, edge: bool, reason: str, layer: str) -> None:
+        nonlocal l1_hits, l2_hits
+        if layer == "L1":
+            l1_hits += 1
+        else:
+            l2_hits += 1
+        probs = tr.get("problems") or []
+        hit_by_leaf_traces[path] += 1
+        hit_by_leaf_problems[path] += len(probs)
+        seen_by_leaf[path] += 1
+        k = max(1, int(sample_per_leaf))
+        sample_obj = {
+            "trace_id": tr["trace_id"],
+            "layer": layer,
+            "reason": reason,
+            "question": QG.clean_question(tr.get("question"), max_chars=180),
+            "answer_preview": QG.make_answer_preview(tr.get("final_answer"), head=200, tail=200),
+            "problem_count": len(probs),
+            "prev_codes": sorted({str(p.get("cluster_code") or "") for p in probs if p.get("cluster_code")}),
+        }
+        bucket = samples_by_leaf[path]
+        if len(bucket) < k:
+            bucket.append(sample_obj)
+        else:
+            j = rng.randrange(seen_by_leaf[path])
+            if j < k:
+                bucket[j] = sample_obj
+
+        tags = leaf_tags.get(path, [])
+        for p in probs:
+            hit_bindings.append(
+                {
+                    "problem_id": int(p["problem_id"]),
+                    "cluster_code": path,
+                    "is_edge": bool(edge),
+                    "tags": tags,
+                }
+            )
+            backup_rows.append(
+                {
+                    "problem_id": int(p["problem_id"]),
+                    "trace_id": tr["trace_id"],
+                    "prev_cluster_code": str(p.get("cluster_code") or ""),
+                    "new_cluster_code": path,
+                    "layer": layer,
+                    "reason": reason,
+                }
+            )
+
+    for tr in trace_iter:
+        if limit > 0 and scanned >= limit:
+            break
+        probs = tr.get("problems") or []
+        if not probs:
+            continue
+        scanned += 1
+        if all(str(p.get("cluster_code") or "").startswith("S13.") for p in probs):
+            skipped_already_s13 += 1
+            continue
+        fa = tr.get("final_answer")
+        if fa is None:
+            continue
+        res = QG.rule_check_trace(
+            tr.get("question"),
+            fa,
+            finish_reason=tr.get("finish_reason", ""),
+            attr_items=probs,
+        )
+        if res["decision"] == "hit":
+            _record_hit(tr, res["path"], bool(res["edge"]), res["reason"], "L1")
+        elif res["decision"] == "gray" and with_llm_gray:
+            m = res["metrics"]
+            tid = tr["trace_id"]
+            gray_by_tid[tid] = tr
+            gray_traces.append(
+                {
+                    "trace_id": tid,
+                    "question": tr.get("question", ""),
+                    "answer_preview": m["answer_preview"],
+                    "raw_len": m["raw_len"],
+                    "effective_len": m["effective_len"],
+                    "finish_reason": m["finish_reason"],
+                    "attr_clues": " || ".join(
+                        f"{p.get('label', '')}" for p in probs[:3] if p.get("label")
+                    ),
+                }
+            )
+
+    print(f"  规则扫描完成：scanned={scanned:,} L1_hits={l1_hits:,} gray_candidates={len(gray_traces):,}")
+    if gray_traces and with_llm_gray:
+        call_text_fn = s13_llm_caller
+        if call_text_fn is None:
+            gws = gateway_checker()
+            if not gws:
+                raise RuntimeError("启用 --with-llm-gray 但归类网关不可达")
+            call_text_fn = lambda p: _extract_response_text(CL.call(gws, p))
+        prompt_path = os.path.join(ROOT, "prompts", "07_s13_verify.md")
+        prompt_tpl = open(prompt_path, encoding="utf-8").read() if os.path.isfile(prompt_path) else ""
+        if prompt_tpl:
+            batch_sz = 30
+            batches = [gray_traces[i : i + batch_sz] for i in range(0, len(gray_traces), batch_sz)]
+            print(f"  L2 灰区 LLM 核验：{len(gray_traces)} traces -> {len(batches)} 批（并发 {concurrency}）")
+            gray_hits: dict[str, tuple[str, bool]] = {}
+            workers = max(1, min(int(concurrency), len(batches)))
+            if workers == 1:
+                gray_hits = QG.verify_gray_traces_llm(gray_traces, call_text_fn, prompt_tpl, batch_size=batch_sz)
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    futs = [
+                        pool.submit(QG.verify_gray_traces_llm, b, call_text_fn, prompt_tpl, batch_size=batch_sz)
+                        for b in batches
+                    ]
+                    for f in concurrent.futures.as_completed(futs):
+                        gray_hits.update(f.result())
+            for tid, (path, is_edge) in gray_hits.items():
+                if tid in gray_by_tid:
+                    _record_hit(gray_by_tid[tid], path, bool(is_edge), "llm_gray_confirmed", "L2")
+
+    ts = now_local().strftime("%Y%m%d_%H%M%S")
+    json_path = report_out or os.path.join(ROOT, "logs", f"backfill_s13_{model}_{ts}.json")
+    md_path = os.path.splitext(json_path)[0] + ".md"
+    os.makedirs(os.path.dirname(os.path.abspath(json_path)), exist_ok=True)
+
+    total_hit_traces = l1_hits + l2_hits
+    report = {
+        "model": model,
+        "mode": "apply" if apply else "dry_run",
+        "since_day": effective_since or None,
+        "generated_at": now_local().isoformat(timespec="seconds"),
+        "scanned_traces": scanned,
+        "skipped_already_s13": skipped_already_s13,
+        "gray_candidates": len(gray_traces),
+        "l1_hit_traces": l1_hits,
+        "l2_hit_traces": l2_hits,
+        "total_hit_traces": total_hit_traces,
+        "total_hit_problems": len(hit_bindings),
+        "hit_rate_traces": round(total_hit_traces / max(1, scanned), 6),
+        "by_leaf": {
+            lf: {
+                "name": leaf_names.get(lf, ""),
+                "traces": hit_by_leaf_traces[lf],
+                "problems": hit_by_leaf_problems[lf],
+            }
+            for lf in sorted(hit_by_leaf_traces)
+        },
+        "samples": {lf: samples_by_leaf[lf] for lf in sorted(samples_by_leaf)},
+    }
+
+    bound_updated = 0
+    published = False
+    backup_jsonl = ""
+    if apply and hit_bindings:
+        backup_dir = os.path.dirname(os.path.abspath(json_path)) if report_out else os.path.join(ROOT, "logs")
+        os.makedirs(backup_dir, exist_ok=True)
+        backup_jsonl = os.path.join(backup_dir, f"backfill_s13_prev_{model}_{ts}.jsonl")
+        with open(backup_jsonl, "w", encoding="utf-8") as bfh:
+            for br in backup_rows:
+                bfh.write(json.dumps(br, ensure_ascii=False) + "\n")
+        cur_tree = backend.current_tree_info(model, include_nodes=False)
+        tree_id = int(cur_tree["tree_id"]) if cur_tree else None
+        bind_stats = backend.bind_clusters(
+            hit_bindings,
+            tree_id=tree_id,
+            cluster_version=ver,
+            batch_size=bind_batch_size,
+        )
+        bound_updated = int(bind_stats.get("updated") or 0)
+        if publish:
+            publish_model(backend, model, reason=f"backfill-s13:{total_hit_traces}")
+            published = True
+    report["bound_updated"] = bound_updated
+    report["published"] = published
+    if backup_jsonl:
+        report["backup_jsonl"] = backup_jsonl
+
+    C.jdump(report, json_path)
+    md_lines = [
+        f"# S13 存量定向回刷报告（{model} · {'APPLY' if apply else 'DRY-RUN'}）",
+        "",
+        f"- 起始日期：{effective_since or 'ALL'}",
+        f"- 扫描 trace：{scanned:,}（跳过已归 S13：{skipped_already_s13:,}，灰区送审：{len(gray_traces):,}）",
+        f"- 命中 trace：{total_hit_traces:,}（{report['hit_rate_traces']:.2%}；L1规则={l1_hits:,}，L2灰区={l2_hits:,}）",
+        f"- 涉及 problem：{len(hit_bindings):,}（实际写库更新={bound_updated:,}，已发版={published}）",
+        "",
+        "## 各子类命中分布",
+        "",
+        "| 叶子 | 名称 | 命中 trace | 涉及 problem |",
+        "|---|---|---:|---:|",
+    ]
+    for lf, st in report["by_leaf"].items():
+        md_lines.append(f"| `{lf}` | {st['name']} | {st['traces']:,} | {st['problems']:,} |")
+    for lf, s_list in report["samples"].items():
+        md_lines += ["", f"## 抽样复核 `{lf}` {leaf_names.get(lf, '')}（{len(s_list)} 条）", ""]
+        for idx, sm in enumerate(s_list, 1):
+            md_lines.append(
+                f"{idx}. `{sm['trace_id']}` [{sm['layer']}:{sm['reason']}] prev={sm['prev_codes']} "
+                f"| Q={sm['question']!r} | A={sm['answer_preview'][:140]!r}"
+            )
+    with open(md_path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(md_lines) + "\n")
+
+    report["report_json"] = json_path
+    report["report_md"] = md_path
+    return report
+
+
+def cmd_backfill_s13(args: argparse.Namespace) -> int:
+    lock = acquire_lock() if args.apply else None
+    if args.apply and lock is None:
+        print("另一批聚类正在运行，本次跳过（锁 runs/.lock）")
+        return 0
+    try:
+        backend = _make_backend(args)
+        models = resolve_models(backend, args.models, args.only)
+        if not models:
+            print("未从 Data Core 发现任何模型，跳过")
+            return 0
+        results = []
+        for m in models:
+            res = run_backfill_s13_model(
+                backend,
+                m,
+                limit=args.limit,
+                days=args.days,
+                since=args.since,
+                concurrency=args.concurrency,
+                sample_per_leaf=args.sample_per_leaf,
+                answers_jsonl=args.answers_jsonl,
+                with_llm_gray=args.with_llm_gray,
+                apply=args.apply,
+                bind_batch_size=args.bind_batch_size,
+                publish=args.publish,
+                report_out=args.report_out if len(models) == 1 else "",
+            )
+            results.append(res)
+        print(json.dumps(results, ensure_ascii=False, indent=2))
+        return 0
+    finally:
+        if lock is not None:
+            lock.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="AIME PG 16 + Data Core HTTP 原生聚类流水线")
     ap.add_argument("--data-core-url", default="", help="Data Core 基地址（默认读 DATA_CORE_URL 或 .runtime/pg_endpoint.json）")
@@ -2868,6 +3605,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_rb.add_argument("--only", default="")
     p_rb.add_argument("--publish", action="store_true", help="回滚后立即发布新树对齐 PG cluster_nodes")
     p_rb.set_defaults(fn=cmd_rollback_l4)
+
+    p_s13 = sub.add_parser("backfill-s13", help="存量 S13 定向干跑抽检与回刷（默认 dry-run 输出每叶统计与抽样）")
+    p_s13.add_argument("--models", default=os.environ.get("CLUSTER_MODELS", "auto"))
+    p_s13.add_argument("--only", default="")
+    p_s13.add_argument("--limit", type=int, default=0, help="最多扫描 trace 数（0=全量）")
+    p_s13.add_argument("--days", type=int, default=0, help="仅扫描最近 N 天（按模型最新 biz_day 反推；0=全量）")
+    p_s13.add_argument("--since", default="", help="指定起始 biz_day（YYYY-MM-DD，优先于 --days）")
+    p_s13.add_argument("--concurrency", type=int, default=int(os.environ.get("CLUSTER_CONCURRENCY", "4")))
+    p_s13.add_argument("--sample-per-leaf", type=int, default=30, help="每类抽样条数（默认 30）")
+    p_s13.add_argument("--answers-jsonl", default="", help="可选离线 trace QA JSONL 文件")
+    p_s13.add_argument("--with-llm-gray", action="store_true", help="对灰区样本同时调轻量 LLM 核验（默认纯规则零 LLM）")
+    p_s13.add_argument("--apply", action="store_true", help="确认抽检无误后实际调 /clusters/bind 写入 PG")
+    p_s13.add_argument("--bind-batch-size", type=int, default=500)
+    p_s13.add_argument("--publish", action="store_true", help="--apply 后立即整树发版")
+    p_s13.add_argument("--report-out", default="", help="指定报告 JSON 输出路径")
+    p_s13.set_defaults(fn=cmd_backfill_s13)
+
+    p_rbs13 = sub.add_parser("rollback-s13", help="根据 backfill-s13 备份 JSONL 还原 cluster_code")
+    p_rbs13.add_argument("--model", required=True)
+    p_rbs13.add_argument("--backup-jsonl", required=True)
+    p_rbs13.add_argument("--bind-batch-size", type=int, default=500)
+    p_rbs13.add_argument("--publish", action="store_true")
+    p_rbs13.set_defaults(fn=cmd_rollback_s13)
 
     return ap
 

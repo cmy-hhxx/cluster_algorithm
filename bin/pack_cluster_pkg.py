@@ -16,7 +16,9 @@ TAX_SRC = os.path.join(ROOT, "taxonomy")
 TAX_DST = os.path.join(PKG_DIR, "builtin_taxonomy")
 PROMPTS_SRC = os.path.join(ROOT, "prompts")
 PROMPTS_DST = os.path.join(PKG_DIR, "prompts")
-SYNC_PROMPTS = ("01_assign.md", "02_l4_induct.md", "03_l4_assign.md", "06_l4_extend.md")
+SYNC_PROMPTS = ("01_assign.md", "02_l4_induct.md", "03_l4_assign.md", "06_l4_extend.md", "07_s13_verify.md")
+QA_GUARD_SRC = os.path.join(ROOT, "bin", "qa_guard.py")
+QA_GUARD_DST = os.path.join(PKG_DIR, "qa_guard.py")
 FORBIDDEN_PROMPTS = ()
 
 SKIP_TAR_DIRS = {"__pycache__", ".git", ".pytest_cache", "build", "dist"}
@@ -74,6 +76,10 @@ def sync_assets() -> None:
         if os.path.exists(fp):
             os.unlink(fp)
 
+    if not os.path.isfile(QA_GUARD_SRC):
+        raise FileNotFoundError(f"主仓缺少 qa_guard.py: {QA_GUARD_SRC}")
+    shutil.copy2(QA_GUARD_SRC, QA_GUARD_DST)
+
 
 def _extract_prod_l4_leaves() -> dict:
     """从主仓 bin/pg_cluster.py 与 bin/run_trees.sh 提取线上已验证 L4 父叶集合。"""
@@ -125,6 +131,11 @@ def check_alignment() -> str:
     for fn in FORBIDDEN_PROMPTS:
         if os.path.exists(os.path.join(PROMPTS_DST, fn)):
             errors.append(f"cluster_pkg/prompts/{fn} 不应存在（当前未被代码调用）")
+
+    if not os.path.isfile(QA_GUARD_DST):
+        errors.append("cluster_pkg/qa_guard.py 缺失")
+    elif _sha256_file(QA_GUARD_SRC) != _sha256_file(QA_GUARD_DST):
+        errors.append("bin/qa_guard.py 与 cluster_pkg/qa_guard.py 内容不一致")
 
     versions = _read_versions()
     uniq_vers = set(versions.values())

@@ -48,14 +48,17 @@ cluster:
   consensus: 1                   # >1 时多遍投票并用分歧标 edge
   retries: 3                     # 单片格式校验重试次数
   path_repair: true              # 越界 path 先附带本环节合法叶清单重问一次
+  qa_guard_s13: true             # 若输入提供 final_answer，按 trace 粒度前置拦截进 S13
+  causal_reroute: true           # 仅在 {S1,S10,S3,S4} 因果链内执行受控纠偏
+  uncertain_arbitrate: false     # 可选对 uncertain=true 边界条目做二次仲裁
 
 adaptive:
   enabled: true                  # 总开关
   auto_component: true           # 未登记 component 自动路由到 S1–S12 并落盘
-  auto_leaf: false               # 默认关闭：严格守住官方 182 叶并在缺叶时写 unresolved_<chunk>.json；仅全新外部业务需要自动造新叶时显式置 true
+  auto_leaf: false               # 默认关闭：严格守住官方 188 叶并在缺叶时写 unresolved_<chunk>.json；仅全新外部业务需要自动造新叶时显式置 true
   min_leaf_items: 1              # 开启 auto_leaf 后触发自适应建叶的最小未归类条数
 
 l4:
   enabled: true                  # 对高影响父叶自动执行 L4 第四层子类下钻（auto 会自动纳入动态 L4 演化父叶）
-  leaves: "auto"                 # "auto" = 主仓线上 12 个已验证父叶（42 子类）+ 动态演化父叶；"all" = l4_nodes.json 全量；"" = 关闭；或逗号分隔叶 id
+  leaves: "auto"                 # "auto" = 主仓线上 14 个已验证父叶（51 子类）+ 动态演化父叶；"all" = l4_nodes.json 全量；"" = 关闭；或逗号分隔叶 id
   min_items: 1

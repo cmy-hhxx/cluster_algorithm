@@ -719,14 +719,17 @@ class ClusterPkgEndToEndTest(unittest.TestCase):
         self.assertIn("NONE 不是新类别", p_strict)
         self.assertIn("自适应建立新叶", p_adapt)
 
-    def test_l4_auto_matches_prod_12_leaves_and_all_includes_15(self):
-        """验证 l4.leaves=auto 严格对齐线上 12 叶（不含 S1.M2.1），而 all 覆盖全部 15 父叶。"""
+    def test_l4_auto_matches_prod_14_leaves_and_all_matches_static_parents(self):
+        """验证 l4.leaves=auto 与 all 严格对齐当前 14 个静态 L4 父叶（含 S1.M2.1 与 S9.M6.5）。"""
         from cluster_pkg.cfg import L4Config
         from cluster_pkg.l4_drill import DEFAULT_L4_LEAVES, _select_l4_jobs
 
         tax = TaxonomyStore.initialize(os.path.join(self.tmp, "tax_l4"))
-        self.assertEqual(len(DEFAULT_L4_LEAVES), 12)
-        self.assertNotIn("S1.M2.1", DEFAULT_L4_LEAVES)
+        static_parents = {k.rsplit(".", 1)[0] for k in tax.l4_nodes if k.count(".") == 3}
+        self.assertEqual(len(DEFAULT_L4_LEAVES), 14)
+        self.assertIn("S1.M2.1", DEFAULT_L4_LEAVES)
+        self.assertIn("S9.M6.5", DEFAULT_L4_LEAVES)
+        self.assertEqual(set(DEFAULT_L4_LEAVES), static_parents)
 
         assignments = {1: ("S1.M2.1", False), 2: ("S3.M3.2", False)}
         items_by_seq = {
@@ -734,7 +737,7 @@ class ClusterPkgEndToEndTest(unittest.TestCase):
             2: {"seq": 2, "component": "finquery", "label": "l2", "definition": "d2", "reason": "r2"},
         }
         jobs_auto = _select_l4_jobs(items_by_seq, assignments, tax, L4Config(enabled=True, leaves="auto", min_items=1))
-        self.assertEqual([j[0] for j in jobs_auto], ["S3.M3.2"])
+        self.assertEqual(sorted(j[0] for j in jobs_auto), ["S1.M2.1", "S3.M3.2"])
 
         jobs_all = _select_l4_jobs(items_by_seq, assignments, tax, L4Config(enabled=True, leaves="all", min_items=1))
         self.assertEqual(sorted(j[0] for j in jobs_all), ["S1.M2.1", "S3.M3.2"])
