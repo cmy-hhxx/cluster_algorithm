@@ -3,8 +3,8 @@
 将「失败 / 流失归因」条目聚成**可下钻、可回溯、可增量演进**的三轴四层聚类树。
 
 - **零运行环境依赖**：纯 Python ≥ 3.9 标准库即可运行（内置轻量 YAML 解析器、Responses / Chat Completions 双协议客户端与 SVG 矢量热力图渲染；若环境装有 `PyYAML` 或 `Pillow` 会自动启用，不装也能完整交付）。
-- **开箱自包含**：内置完整三轴分类法（13 环节 × 7 机制 × 188 叶，含 `S13` 异常生成拦截；L4 默认对齐主仓线上 14 个静态 L4 父叶 / 51 个子类，`l4.leaves: "all"` 可启用 `l4_nodes.json` 全量）与提示词规格，支持直接复制 `cluster_pkg/`、解压独立归档包或离线 `pip install` 使用。
-- **严格口径优先 + 可选自适应建叶**：默认开启未知 `component` 自动路由责任段（`auto_component: true`），但**默认关闭自动建叶（`auto_leaf: false`）**，严格守住官方 188 叶并在缺叶时写出 `unresolved_<chunk>.json`；外部全新业务需自动扩充新 L3 叶子时可显式设 `adaptive.auto_leaf: true`（强制通过 `taxonomy_lint` 零错误门禁后落盘）。
+- **开箱自包含**：内置完整三轴分类法（13 环节 × 7 机制 × 189 叶，含 `S13` 异常生成拦截；L4 默认对齐主仓线上 14 个静态 L4 父叶 / 51 个子类，`l4.leaves: "all"` 可启用 `l4_nodes.json` 全量）与提示词规格，支持直接复制 `cluster_pkg/`、解压独立归档包或离线 `pip install` 使用。
+- **严格口径优先 + 可选自适应建叶**：默认开启未知 `component` 自动路由责任段（`auto_component: true`），但**默认关闭自动建叶（`auto_leaf: false`）**，严格守住官方 189 叶并在缺叶时写出 `unresolved_<chunk>.json`；外部全新业务需自动扩充新 L3 叶子时可显式设 `adaptive.auto_leaf: true`（强制通过 `taxonomy_lint` 零错误门禁后落盘）。
 - **原子安全增量与脏数据清理**：传入原来的聚类树目录（`tree_dir`），自动按 `(trace_id, problem_index)`（以及 `session_problem` 独立作用域）复用历史判定，仅对新增条目调用模型；升级包版本后如需向旧 `tree_dir/taxonomy/` 增量合入新版官方组件/叶子，可显式设 `sync_builtin_taxonomy: true`；支持 `--prune` 按清单或 `self-session` 清理脏数据并零 API 重聚合；全部产物先在临时目录通过 `verify`（`errors=0, locator_mismatch=0`）后再原子替换目标目录。
 
 ---

@@ -237,7 +237,7 @@ class QAGuardUnitTest(unittest.TestCase):
         r_tc = QG.rule_check_trace("Top 10 SP500", fa_tc, trace_status=ts_tc)
         self.assertEqual((r_tc["decision"], r_tc["path"], r_tc["reason"]), ("hit", "S13.M1.1", "trace_aborted_on_tool_call"))
 
-        # 3) last llm_turn ended on ask_user -> valid clarification -> MUST pass (not S13!)
+        # 3) last llm_turn ended on ask_user with <500 chars -> ended_on_ask_user -> L1 S13.M1.2
         fa_ask, ts_ask = QG.extract_trace_signals({
             "traces": [{
                 "messages": [
@@ -246,8 +246,21 @@ class QAGuardUnitTest(unittest.TestCase):
                 ]
             }]
         })
-        self.assertEqual(ts_ask, "")
-        self.assertEqual(QG.rule_check_trace("Analyze stock", fa_ask, trace_status=ts_ask)["decision"], "pass")
+        self.assertEqual(ts_ask, "ended_on_ask_user")
+        r_ask = QG.rule_check_trace("Analyze stock", fa_ask, trace_status=ts_ask)
+        self.assertEqual((r_ask["decision"], r_ask["path"], r_ask["reason"]), ("hit", "S13.M1.2", "trace_ended_on_ask_user"))
+
+        # 3b) last llm_turn ended on ask_user AFTER >=500 chars real answer -> pass (not S13)
+        long_ans_ask = (
+            "## Summary\n\n"
+            + "".join(
+                f"Segment {i}: NVDA revenue grew {20 + i}% YoY with ${10 + i}.2B bookings. "
+                for i in range(10)
+            )
+            + "Which peer set would you like to compare next?"
+        )
+        r_ask_long = QG.rule_check_trace("Analyze NVDA", long_ans_ask, trace_status="ended_on_ask_user")
+        self.assertEqual(r_ask_long["decision"], "pass")
 
         # 4) >600-char planner JSON leak -> L1 S13.M1.1 (planner_json_leaked)
         big_planner_json = (

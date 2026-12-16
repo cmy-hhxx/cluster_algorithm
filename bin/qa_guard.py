@@ -10,7 +10,7 @@ import json
 import re
 from typing import Any, Callable
 
-S13_LEAVES = ("S13.M1.1", "S13.M3.1", "S13.M3.2", "S13.M3.3")
+S13_LEAVES = ("S13.M1.1", "S13.M1.2", "S13.M3.1", "S13.M3.2", "S13.M3.3")
 S13_LEAF_SET = frozenset(S13_LEAVES)
 CAUSAL_CHAIN_STAGES = frozenset({"S1", "S10", "S3", "S4"})
 
@@ -268,10 +268,11 @@ def extract_final_answer_from_trace_doc(doc: Any) -> str | None:
 def extract_trace_signals(doc: Any) -> tuple[str | None, str]:
     """Extract (final_answer, trace_status) from an eval_input trace document.
 
-    `trace_status` detects structural execution aborts in the final `llm_turn`:
+    `trace_status` detects structural execution stops in the final `llm_turn`:
       - `"output_none"`: final llm_turn produced empty/None output without synthesis.
+      - `"ended_on_ask_user"`: final llm_turn called `ask_user`-style clarification tools.
       - `"aborted_on_tool_call"`: final llm_turn ended on non-interactive tool_calls
-        (e.g. shell/web_search/view_skill), excluding `ask_user`-style clarification tools.
+        (e.g. shell/web_search/view_skill).
     """
     fa = extract_final_answer_from_trace_doc(doc)
     if not isinstance(doc, dict):
@@ -302,7 +303,9 @@ def extract_trace_signals(doc: Any) -> tuple[str | None, str]:
                         nm = fn.get("name") if isinstance(fn, dict) else tc.get("name")
                         if nm:
                             tool_names.append(str(nm))
-        if tool_names and not any(nm.lower() in _INTERACTIVE_USER_TOOLS for nm in tool_names):
+        if tool_names:
+            if any(nm.lower() in _INTERACTIVE_USER_TOOLS for nm in tool_names):
+                return fa, "ended_on_ask_user"
             return fa, "aborted_on_tool_call"
 
     return fa, ""
@@ -464,13 +467,21 @@ def rule_check_trace(
             "metrics": metrics,
         }
 
-    # L1.5: Trace aborted without final synthesis (final llm_turn returned None or ended on non-user tool_call)
+    # L1.5: Trace stopped without final synthesis (empty return / aborted tool_call / ask_user clarification)
     if trace_status in {"output_none", "aborted_on_tool_call"} and eff_len < 500:
         return {
             "decision": "hit",
             "path": "S13.M1.1",
             "edge": False,
             "reason": f"trace_{trace_status}",
+            "metrics": metrics,
+        }
+    if trace_status == "ended_on_ask_user" and eff_len < 500:
+        return {
+            "decision": "hit",
+            "path": "S13.M1.2",
+            "edge": False,
+            "reason": "trace_ended_on_ask_user",
             "metrics": metrics,
         }
 
