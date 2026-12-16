@@ -789,16 +789,21 @@ class PGBackend:
             probs = b["problems"]
             if all(str(p.get("cluster_code") or "").startswith("S13.") for p in probs):
                 b["final_answer"] = None
+                b["trace_status"] = ""
                 return b
             rel, off, ln = b.pop("_blob")
             if rel and off is not None and ln:
                 try:
                     doc = self.pread_attr(str(rel), int(off), int(ln))
-                    b["final_answer"] = QG.extract_final_answer_from_trace_doc(doc)
+                    fa, ts = QG.extract_trace_signals(doc)
+                    b["final_answer"] = fa
+                    b["trace_status"] = ts
                 except Exception:
                     b["final_answer"] = None
+                    b["trace_status"] = ""
             else:
                 b["final_answer"] = None
+                b["trace_status"] = ""
             return b
 
         with self.connect_ro("aime_cluster_s13_backfill") as conn:
@@ -888,8 +893,8 @@ def hydrate_claimed_rows(rows: list[dict[str, Any]], backend: PGBackend) -> dict
     return hydrated
 
 
-def hydrate_final_answers_ro(rows: list[dict[str, Any]], backend: PGBackend) -> dict[int, str]:
-    """当 claim payload 未自带 final_answer 时，同机经本地 RO PG + Zstd pread 补齐原始终稿（失败则静默跳过）。"""
+def hydrate_trace_signals_ro(rows: list[dict[str, Any]], backend: PGBackend) -> dict[int, tuple[str, str]]:
+    """当 claim payload 未自带 final_answer 时，同机经本地 RO PG + Zstd pread 补齐 (final_answer, trace_status)。"""
     if not hasattr(backend, "lookup_input_blobs_ro") or not hasattr(backend, "pread_attr"):
         return {}
     need_iids = sorted({
@@ -903,16 +908,21 @@ def hydrate_final_answers_ro(rows: list[dict[str, Any]], backend: PGBackend) -> 
         blobs = backend.lookup_input_blobs_ro(need_iids)
     except Exception:
         return {}
-    out: dict[int, str] = {}
+    out: dict[int, tuple[str, str]] = {}
     for iid, (rel, off, ln) in blobs.items():
         try:
             doc = backend.pread_attr(rel, off, ln)
-            fa = QG.extract_final_answer_from_trace_doc(doc)
+            fa, ts = QG.extract_trace_signals(doc)
             if fa is not None:
-                out[iid] = fa
+                out[iid] = (fa, ts)
         except Exception:
             continue
     return out
+
+
+def hydrate_final_answers_ro(rows: list[dict[str, Any]], backend: PGBackend) -> dict[int, str]:
+    """当 claim payload 未自带 final_answer 时，同机经本地 RO PG + Zstd pread 补齐原始终稿（兼容旧签名）。"""
+    return {iid: fa for iid, (fa, _ts) in hydrate_trace_signals_ro(rows, backend).items()}
 
 
 def build_delta_items(
@@ -920,7 +930,7 @@ def build_delta_items(
     hydrated: dict[int, dict[str, Any]],
     *,
     channel: str = "aime",
-    final_answers: dict[int, str] | None = None,
+    final_answers: dict[int, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """把 claim 返回行 + 文本明细转换成标准 items 列表，并隔离未登记组件。"""
     cmap = C.component_map()
@@ -959,8 +969,15 @@ def build_delta_items(
         batch_id = C.clean(r.get("batch_id")) or biz_day
         cid = C.clean(r.get("case_id")) or tid
         raw_fa = r["final_answer"] if "final_answer" in r else prob.get("final_answer")
+        trace_status = C.clean(r.get("trace_status") or prob.get("trace_status"))
         if raw_fa is None and final_answers and r.get("input_id") is not None:
-            raw_fa = final_answers.get(int(r["input_id"]))
+            sig = final_answers.get(int(r["input_id"]))
+            if isinstance(sig, tuple):
+                raw_fa, sig_ts = sig[0], C.clean(sig[1])
+                if sig_ts and not trace_status:
+                    trace_status = sig_ts
+            else:
+                raw_fa = sig
         finish_reason = C.clean(r.get("finish_reason") or prob.get("finish_reason"))
         item_rec = {
                 "seq": pid,
@@ -997,6 +1014,8 @@ def build_delta_items(
             item_rec["final_answer"] = raw_fa
             if finish_reason:
                 item_rec["finish_reason"] = finish_reason
+            if trace_status:
+                item_rec["trace_status"] = trace_status
         valid_items.append(item_rec)
     return valid_items, unregistered
 
@@ -1041,8 +1060,9 @@ def intercept_s13_items(
         if fa is None:
             continue
         fr = next((x.get("finish_reason", "") for x in grp if x.get("finish_reason")), "")
+        ts = next((x.get("trace_status", "") for x in grp if x.get("trace_status")), "")
         q = next((x.get("question", "") for x in grp if x.get("question")), "")
-        res = QG.rule_check_trace(q, fa, finish_reason=fr, attr_items=grp)
+        res = QG.rule_check_trace(q, fa, finish_reason=fr, trace_status=ts, attr_items=grp)
         if res["decision"] == "hit":
             intercepted_tids.add(tid)
             stats["l1_traces"] += 1
@@ -2156,7 +2176,7 @@ def run_incremental_model(
                 f"（include_payload={include_payload}，lease={lease_seconds}s）"
             )
             hydrated = hydrate_claimed_rows(rows, backend)
-            final_answers = hydrate_final_answers_ro(rows, backend)
+            final_answers = hydrate_trace_signals_ro(rows, backend)
             valid_items, unregistered = build_delta_items(rows, hydrated, channel="aime", final_answers=final_answers)
 
             # 1. 未登记组件毒丸立即显式上报 clusters/fail(status="unregistered") 隔离
@@ -3340,6 +3360,7 @@ def run_backfill_s13_model(
             tr.get("question"),
             fa,
             finish_reason=tr.get("finish_reason", ""),
+            trace_status=tr.get("trace_status", ""),
             attr_items=probs,
         )
         if res["decision"] == "hit":

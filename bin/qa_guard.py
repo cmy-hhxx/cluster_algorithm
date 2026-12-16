@@ -47,6 +47,7 @@ _SYSTEM_FALLBACK_RE = re.compile(
     r"rate\s+limit\s+exceeded|"
     r"network\s+(?:error|timeout|connection\s+lost)|"
     r"traceback\s*\(most recent call last\)|"
+    r"encountered\s+an\s+issue\s+in\s+processing\s+your\s+request|"
     r"系统繁忙|服务(?:暂时)?不可用|服务异常|网络异常[^。\n]{0,20}(?:重试|稍后)|请求超时[^。\n]{0,20}(?:重试|稍后)"
     r")",
     re.IGNORECASE,
@@ -66,24 +67,34 @@ _ATTR_ABNORMAL_CUE_RE = re.compile(
     r"过程性状态句|只输出[^。\n]{0,15}(?:推理脚手架|工具调用)|答案区块为空|"
     r"网络[^。\n]{0,12}中断|"
     r"终稿中途截断|答复截断|只输出进度说明|预告代替答案|以内部检索计划代替|"
-    r"终稿只承诺未交付|终稿未输出任何实质答复|未输出任何实质答复|未交付任何数据"
+    r"终稿只承诺未交付|终稿未输出任何实质答复|未输出任何实质答复|未交付任何数据|"
+    r"终稿为空|重复占位|复述计划句|只输出内部过程叙述"
     r")"
 )
 
 _PROCESS_STATUS_RE = re.compile(
-    r"(?:正在读取|正在查询|正在获取|正在加载|马上就好|请稍候|稍等片刻|"
-    r"let me check|one moment|working on it|fetching the data|retrieving|"
-    r"i(?:'ll| will)\s+(?:verify|check|pull)|let me pull|before naming any entry|"
-    r"akan saya cek|saya akan memeriksa)",
+    r"(?:正在读取|正在查询|正在获取|正在加载|马上就好|请稍候|稍等片刻|先拉取|先核对|"
+    r"let me (?:check|pull|analyze|locate)|one moment|working on it|fetching the data|retrieving|"
+    r"reading it now|now i(?:'ll| will) run|i(?:'ll| will)\s+(?:verify|check|pull|lay out)|"
+    r"before naming any entry|akan saya cek|saya akan memeriksa)",
     re.IGNORECASE,
 )
 
+_INTERACTIVE_USER_TOOLS = frozenset({"ask_user", "ask_human", "ask_question", "clarify", "request_user_input"})
 _EMPTY_JSON_SHELL_RE = re.compile(
     r"^(?:```(?:json)?\s*)?(?:\[\]|\{\}|null|\"\"|'')\s*(?:```)?$",
     re.IGNORECASE,
 )
 _JSON_ONLY_BLOCK_RE = re.compile(
     r"^```(?:json)?\s*[\[\{][\s\S]*[\]\}]\s*```$",
+    re.IGNORECASE,
+)
+_BARE_JSON_SHELL_RE = re.compile(
+    r"^(?:```(?:json)?\s*)?[\[\{][\s\S]*[\]\}]\s*(?:```)?$",
+    re.IGNORECASE,
+)
+_PLANNER_JSON_CONTENT_RE = re.compile(
+    r'"type"\s*:\s*"(?:finquery|search|switch_to_high_mode|web_search|tool_call)"',
     re.IGNORECASE,
 )
 
@@ -153,6 +164,14 @@ def _has_repetition_loop(text: str) -> bool:
         return False
     sample = text[-1200:]
     return bool(re.search(r"(.{12,80}?)\1{5,}", sample, re.DOTALL))
+
+
+def _has_repetitive_filler_loop(text: str) -> bool:
+    """Detect long paraphrase/filler narration loops via very low unique-line ratio."""
+    if len(text) < 2000:
+        return False
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return len(lines) >= 10 and (len(set(lines)) / len(lines)) < 0.35
 
 
 def _has_garbled_tail(text: str) -> bool:
@@ -246,6 +265,49 @@ def extract_final_answer_from_trace_doc(doc: Any) -> str | None:
     return fa_text
 
 
+def extract_trace_signals(doc: Any) -> tuple[str | None, str]:
+    """Extract (final_answer, trace_status) from an eval_input trace document.
+
+    `trace_status` detects structural execution aborts in the final `llm_turn`:
+      - `"output_none"`: final llm_turn produced empty/None output without synthesis.
+      - `"aborted_on_tool_call"`: final llm_turn ended on non-interactive tool_calls
+        (e.g. shell/web_search/view_skill), excluding `ask_user`-style clarification tools.
+    """
+    fa = extract_final_answer_from_trace_doc(doc)
+    if not isinstance(doc, dict):
+        return fa, ""
+    traces = doc.get("traces")
+    if isinstance(traces, list) and traces and isinstance(traces[-1], dict):
+        msgs = traces[-1].get("messages")
+    else:
+        msgs = doc.get("messages")
+    if not isinstance(msgs, list):
+        return fa, ""
+
+    llm_turns = [m for m in msgs if isinstance(m, dict) and m.get("type") == "llm_turn"]
+    if not llm_turns:
+        return fa, ""
+
+    last_out = llm_turns[-1].get("output")
+    if last_out is None or last_out == []:
+        return fa, "output_none"
+
+    if isinstance(last_out, list):
+        tool_names: list[str] = []
+        for item in last_out:
+            if isinstance(item, dict) and isinstance(item.get("tool_calls"), list):
+                for tc in item["tool_calls"]:
+                    if isinstance(tc, dict):
+                        fn = tc.get("function")
+                        nm = fn.get("name") if isinstance(fn, dict) else tc.get("name")
+                        if nm:
+                            tool_names.append(str(nm))
+        if tool_names and not any(nm.lower() in _INTERACTIVE_USER_TOOLS for nm in tool_names):
+            return fa, "aborted_on_tool_call"
+
+    return fa, ""
+
+
 def inspect_answer(raw_answer: Any, finish_reason: str = "") -> dict[str, Any]:
     """Compute read-only structural metrics on final_answer without mutating the original text."""
     if raw_answer is None:
@@ -261,6 +323,7 @@ def inspect_answer(raw_answer: Any, finish_reason: str = "") -> dict[str, Any]:
             "has_garbled_tail": False,
             "is_empty_json_shell": False,
             "is_json_only_block": False,
+            "is_planner_json_leak": False,
             "effective_tail": "",
             "last_line": "",
             "answer_preview": "",
@@ -293,10 +356,13 @@ def inspect_answer(raw_answer: Any, finish_reason: str = "") -> dict[str, Any]:
         "has_unclosed_code_fence": has_unclosed_code_fence,
         "has_only_tool_call": has_only_tool_call,
         "has_only_think": has_only_think,
-        "has_repetition_loop": _has_repetition_loop(scratch),
+        "has_repetition_loop": _has_repetition_loop(scratch) or _has_repetitive_filler_loop(scratch),
         "has_garbled_tail": _has_garbled_tail(scratch),
         "is_empty_json_shell": bool(scratch and _EMPTY_JSON_SHELL_RE.fullmatch(scratch)),
         "is_json_only_block": bool(scratch and _JSON_ONLY_BLOCK_RE.fullmatch(scratch)),
+        "is_planner_json_leak": bool(
+            scratch and _BARE_JSON_SHELL_RE.fullmatch(scratch) and _PLANNER_JSON_CONTENT_RE.search(scratch)
+        ),
         "effective_tail": scratch[-120:] if scratch else "",
         "last_line": last_line,
         "answer_preview": make_answer_preview(raw_stripped),
@@ -322,6 +388,7 @@ def rule_check_trace(
     final_answer: Any,
     *,
     finish_reason: str = "",
+    trace_status: str = "",
     attr_items: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run L1 deterministic rules and L2 gray-zone trigger detection for a single trace."""
@@ -376,13 +443,34 @@ def rule_check_trace(
             "metrics": metrics,
         }
 
-    # L1.4: Only tool_call, only <think>, or empty JSON shell (e.g. ```json\n[]\n```)
-    if metrics["has_only_tool_call"] or metrics["has_only_think"] or metrics.get("is_empty_json_shell"):
+    # L1.4: Only tool_call, only <think>, empty JSON shell, or raw planner JSON block leaked as answer
+    if (
+        metrics["has_only_tool_call"]
+        or metrics["has_only_think"]
+        or metrics.get("is_empty_json_shell")
+        or metrics.get("is_planner_json_leak")
+    ):
+        if metrics.get("is_empty_json_shell"):
+            reason_l14 = "empty_json_shell"
+        elif metrics.get("is_planner_json_leak"):
+            reason_l14 = "planner_json_leaked"
+        else:
+            reason_l14 = "tool_call_or_think_only"
         return {
             "decision": "hit",
             "path": "S13.M1.1",
             "edge": False,
-            "reason": "empty_json_shell" if metrics.get("is_empty_json_shell") else "tool_call_or_think_only",
+            "reason": reason_l14,
+            "metrics": metrics,
+        }
+
+    # L1.5: Trace aborted without final synthesis (final llm_turn returned None or ended on non-user tool_call)
+    if trace_status in {"output_none", "aborted_on_tool_call"} and eff_len < 500:
+        return {
+            "decision": "hit",
+            "path": "S13.M1.1",
+            "edge": False,
+            "reason": f"trace_{trace_status}",
             "metrics": metrics,
         }
 

@@ -209,6 +209,71 @@ class QAGuardUnitTest(unittest.TestCase):
             ("hit", "S13.M3.1"),
         )
 
+    def test_extract_trace_signals_and_enhanced_l1_rules(self):
+        # 1) last llm_turn output=None + short preamble -> output_none -> L1 S13.M1.1
+        fa_none, ts_none = QG.extract_trace_signals({
+            "traces": [{
+                "messages": [
+                    {"type": "llm_turn", "name": "llm-call-0", "output": [{"role": "assistant", "content": "Checking options.", "tool_calls": [{"function": {"name": "shell"}}]}]},
+                    {"type": "llm_turn", "name": "llm-call-1", "output": None},
+                    {"type": "final_answer", "content": "The dividend artifact is ready — reading it now."},
+                ]
+            }]
+        })
+        self.assertEqual(ts_none, "output_none")
+        r_none = QG.rule_check_trace("Check dividend", fa_none, trace_status=ts_none)
+        self.assertEqual((r_none["decision"], r_none["path"], r_none["reason"]), ("hit", "S13.M1.1", "trace_output_none"))
+
+        # 2) last llm_turn ended on non-interactive tool_calls (e.g. shell) -> aborted_on_tool_call -> L1 S13.M1.1
+        fa_tc, ts_tc = QG.extract_trace_signals({
+            "traces": [{
+                "messages": [
+                    {"type": "llm_turn", "name": "llm-call-1", "output": [{"role": "assistant", "content": "我來查標普500指數成分股。", "tool_calls": [{"function": {"name": "shell"}}]}]},
+                    {"type": "final_answer", "content": "我來查標普500指數成分股。"},
+                ]
+            }]
+        })
+        self.assertEqual(ts_tc, "aborted_on_tool_call")
+        r_tc = QG.rule_check_trace("Top 10 SP500", fa_tc, trace_status=ts_tc)
+        self.assertEqual((r_tc["decision"], r_tc["path"], r_tc["reason"]), ("hit", "S13.M1.1", "trace_aborted_on_tool_call"))
+
+        # 3) last llm_turn ended on ask_user -> valid clarification -> MUST pass (not S13!)
+        fa_ask, ts_ask = QG.extract_trace_signals({
+            "traces": [{
+                "messages": [
+                    {"type": "llm_turn", "name": "llm-call-1", "output": [{"role": "assistant", "content": "Which ticker and timeframe do you want me to analyze?", "tool_calls": [{"function": {"name": "ask_user"}}]}]},
+                    {"type": "final_answer", "content": "Which ticker and timeframe do you want me to analyze?"},
+                ]
+            }]
+        })
+        self.assertEqual(ts_ask, "")
+        self.assertEqual(QG.rule_check_trace("Analyze stock", fa_ask, trace_status=ts_ask)["decision"], "pass")
+
+        # 4) >600-char planner JSON leak -> L1 S13.M1.1 (planner_json_leaked)
+        big_planner_json = (
+            '```json\n[\n  {\n    "type": "finquery",\n    "content": [\n'
+            + '      "Stock NVDA, AVGO, AMD, TSM, MU: Closing Price, P/E(TTM), Forward P/E, Revenue Growth YoY, Free Cash Flow",\n' * 6
+            + '      "Compare valuations"\n    ]\n  }\n]\n```'
+        )
+        self.assertGreater(len(big_planner_json), 600)
+        r_pjson = QG.rule_check_trace("Compare semis", big_planner_json)
+        self.assertEqual((r_pjson["decision"], r_pjson["path"], r_pjson["reason"]), ("hit", "S13.M1.1", "planner_json_leaked"))
+
+        # 5) Encountered an issue fallback -> L1 S13.M3.3
+        r_issue = QG.rule_check_trace("AAPL?", "I'm sorry, but I encountered an issue in processing your request. Please try again later.")
+        self.assertEqual((r_issue["decision"], r_issue["path"]), ("hit", "S13.M3.3"))
+
+        # 6) >2000-char repetitive paraphrase filler narration -> L1 S13.M3.2
+        filler_lines = [
+            "I'll pull the latest price action and Q3 numbers before giving you a verdict.",
+            "Let me check the technicals and current valuation levels first.",
+            "Working on retrieving the latest institutional flow data now.",
+        ] * 15
+        filler_ans = "\n".join(filler_lines)
+        self.assertGreater(len(filler_ans), 2000)
+        r_filler = QG.rule_check_trace("Buy NVDA?", filler_ans)
+        self.assertEqual((r_filler["decision"], r_filler["path"]), ("hit", "S13.M3.2"))
+
     def test_verify_gray_traces_llm_fail_open(self):
         gray = [
             {"trace_id": "t_bad", "question": "Q1", "answer_preview": "正在读取数据", "raw_len": 12, "effective_len": 12},
